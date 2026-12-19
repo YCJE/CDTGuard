@@ -39,14 +39,11 @@ ALLOW_UNVERIFIED="${CDT_GUARD_ALLOW_UNVERIFIED:-0}"
 
 MODE="single"
 LISTEN=""
-LISTEN_SET=0
 ARCHIVE=""
 EXPECTED_SHA=""
 TRUSTED_PROXIES=()
-TRUSTED_SET=0
 ACTION="install"
 PURGE=0
-MODE_SET=0
 
 log()  { printf '[cdt-guard] %s\n' "$*"; }
 warn() { printf '[cdt-guard] WARN: %s\n' "$*" >&2; }
@@ -76,12 +73,12 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --mode) MODE="${2:-}"; MODE_SET=1; shift 2 ;;
-    --mode=*) MODE="${1#*=}"; MODE_SET=1; shift ;;
-    --listen) LISTEN="${2:-}"; LISTEN_SET=1; shift 2 ;;
-    --listen=*) LISTEN="${1#*=}"; LISTEN_SET=1; shift ;;
-    --trusted-proxy) TRUSTED_PROXIES+=("${2:-}"); TRUSTED_SET=1; shift 2 ;;
-    --trusted-proxy=*) TRUSTED_PROXIES+=("${1#*=}"); TRUSTED_SET=1; shift ;;
+    --mode) MODE="${2:-}"; shift 2 ;;
+    --mode=*) MODE="${1#*=}"; shift ;;
+    --listen) LISTEN="${2:-}"; shift 2 ;;
+    --listen=*) LISTEN="${1#*=}"; shift ;;
+    --trusted-proxy) TRUSTED_PROXIES+=("${2:-}"); shift 2 ;;
+    --trusted-proxy=*) TRUSTED_PROXIES+=("${1#*=}"); shift ;;
     --version) VERSION="${2:-}"; shift 2 ;;
     --version=*) VERSION="${1#*=}"; shift ;;
     --from-file) ARCHIVE="${2:-}"; shift 2 ;;
@@ -173,7 +170,7 @@ lookup_checksum() {
 }
 
 prepare_archive() {
-  local archive_path="$1" archive_name expected actual
+  local archive_path="$1" archive_name
   archive_name="$(basename "$archive_path")"
   local extract_dir="${TMP_DIR}/extract"
   mkdir -p "$extract_dir"
