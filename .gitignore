@@ -1,0 +1,26 @@
+# Go
+/bin/
+*.exe
+*.test
+*.out
+coverage.*
+
+# Runtime data
+data/
+demo-data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+setup.token
+master.key
+.env
+
+# Frontend dependencies (the embedded build in internal/web/dist is committed so `go build` works standalone)
+web/node_modules/
+
+# Editors / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

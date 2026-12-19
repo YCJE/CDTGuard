@@ -1,0 +1,10 @@
+# Copy to /etc/caddy/Caddyfile and replace panel.example.com with your domain.
+# Caddy obtains and renews the HTTPS certificate automatically.
+panel.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:43210
+}
+
+# In /etc/cdt-guard/config.toml, trust the local proxy so the panel can read
+# X-Forwarded-For / X-Forwarded-Proto safely:
+#   trusted_proxies = ["127.0.0.1/32", "::1/128"]

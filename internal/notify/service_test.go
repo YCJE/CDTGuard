@@ -1,0 +1,93 @@
+package notify
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"cdtguard/internal/domain"
+)
+
+func TestEnabledChannels(t *testing.T) {
+	cfg := domain.NotificationConfig{
+		Email:    domain.EmailConfig{Enabled: true, Host: "smtp.example.com", To: "ops@example.com"},
+		Telegram: domain.TelegramConfig{Enabled: true, Token: "t", ChatID: "1"},
+		Webhook:  domain.WebhookConfig{Enabled: true, URL: "https://example.com/hook"},
+	}
+	channels := EnabledChannels(cfg)
+	if len(channels) != 3 {
+		t.Fatalf("expected 3 channels, got %#v", channels)
+	}
+	cfg.Telegram.ChatID = ""
+	if got := EnabledChannels(cfg); len(got) != 2 {
+		t.Fatalf("telegram without chat id must be disabled, got %#v", got)
+	}
+}
+
+func TestWebhookSendsJSONAndSignature(t *testing.T) {
+	var gotBody []byte
+	var gotSignature, gotContentType string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		gotSignature = r.Header.Get("X-CDT-Signature")
+		gotContentType = r.Header.Get("Content-Type")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	svc := New()
+	event := domain.NotificationEvent{
+		ID: "evt_1", Type: "guard_triggered", Title: "触发熔断", Summary: "流量池达到停机线",
+		Fields: map[string]string{"当前流量": "19.35 GB"}, CreatedAt: time.Now().UTC(),
+	}
+	cfg := domain.NotificationConfig{Webhook: domain.WebhookConfig{URL: srv.URL, Secret: "topsecret"}}
+	if err := svc.Send(context.Background(), domain.ChannelWebhook, event, cfg); err != nil {
+		t.Fatalf("send webhook: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(gotBody, &payload); err != nil {
+		t.Fatalf("invalid webhook JSON: %v", err)
+	}
+	if payload["title"] != "触发熔断" || payload["type"] != "guard_triggered" {
+		t.Fatalf("unexpected payload: %#v", payload)
+	}
+	if !strings.HasPrefix(gotContentType, "application/json") {
+		t.Fatalf("unexpected content-type: %s", gotContentType)
+	}
+	mac := hmac.New(sha256.New, []byte("topsecret"))
+	_, _ = mac.Write(gotBody)
+	want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if gotSignature != want {
+		t.Fatalf("signature mismatch: got %s want %s", gotSignature, want)
+	}
+}
+
+func TestTelegramUsesChatAndBaseURL(t *testing.T) {
+	var gotPath, gotChat, gotText string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotChat, _ = body["chat_id"].(string)
+		gotText, _ = body["text"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+	svc := New()
+	event := domain.NotificationEvent{Type: "guard_warning", Title: "流量预警", Summary: "达到预警线", Fields: map[string]string{"流量池": "杭州"}}
+	cfg := domain.NotificationConfig{Telegram: domain.TelegramConfig{Token: "123:abc", ChatID: "98765", BaseURL: srv.URL}}
+	if err := svc.Send(context.Background(), domain.ChannelTelegram, event, cfg); err != nil {
+		t.Fatalf("send telegram: %v", err)
+	}
+	if gotPath != "/bot123:abc/sendMessage" || gotChat != "98765" || !strings.Contains(gotText, "流量预警") || !strings.Contains(gotText, "流量池: 杭州") {
+		t.Fatalf("unexpected telegram request: path=%s chat=%s text=%s", gotPath, gotChat, gotText)
+	}
+}

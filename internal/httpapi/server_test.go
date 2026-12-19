@@ -1,0 +1,447 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"cdtguard/internal/aliyun"
+	"cdtguard/internal/domain"
+	"cdtguard/internal/engine"
+	"cdtguard/internal/store"
+)
+
+type testProvider struct {
+	mu        sync.Mutex
+	instances map[string]aliyun.InstanceInfo
+	traffic   map[string]float64
+	stopped   []string
+}
+
+func newTestProvider() *testProvider {
+	return &testProvider{instances: map[string]aliyun.InstanceInfo{}, traffic: map[string]float64{domain.ScopeChina: 10}}
+}
+
+func (p *testProvider) DiscoverInstances(ctx context.Context, cred aliyun.Credentials, region string) ([]aliyun.InstanceInfo, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := []aliyun.InstanceInfo{}
+	for _, info := range p.instances {
+		if info.RegionID == region {
+			out = append(out, info)
+		}
+	}
+	return out, nil
+}
+
+func (p *testProvider) GetInstances(ctx context.Context, cred aliyun.Credentials, region string, ids []string) ([]aliyun.InstanceInfo, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := []aliyun.InstanceInfo{}
+	for _, id := range ids {
+		if info, ok := p.instances[id]; ok {
+			out = append(out, info)
+		}
+	}
+	return out, nil
+}
+
+func (p *testProvider) GetTraffic(ctx context.Context, cred aliyun.Credentials, scope string) (aliyun.TrafficResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	gb := p.traffic[scope]
+	return aliyun.TrafficResult{UsedGB: gb, ByRegion: map[string]float64{"cn-hangzhou": gb}, FetchedAt: time.Now().UTC()}, nil
+}
+
+func (p *testProvider) ControlInstance(ctx context.Context, cred aliyun.Credentials, region, instanceID, action, stopMode string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopped = append(p.stopped, action+":"+instanceID)
+	return nil
+}
+
+func (p *testProvider) GetBalance(ctx context.Context, cred aliyun.Credentials) (aliyun.BillingBalance, error) {
+	return aliyun.BillingBalance{Amount: 42, Currency: "CNY"}, nil
+}
+
+func (p *testProvider) GetInstanceBills(ctx context.Context, cred aliyun.Credentials, cycle string) (aliyun.BillingCosts, error) {
+	return aliyun.BillingCosts{Total: 12.5, ByItem: map[string]float64{"i-test-1": 12.5}, Currency: "CNY"}, nil
+}
+
+func (p *testProvider) GetCDTBill(ctx context.Context, cred aliyun.Credentials, cycle string) (aliyun.BillingCosts, error) {
+	return aliyun.BillingCosts{Total: 3.5, ByItem: map[string]float64{"cdt": 3.5}, Currency: "CNY"}, nil
+}
+
+type testEnv struct {
+	t       *testing.T
+	st      *store.Store
+	prov    *testProvider
+	eng     *engine.Engine
+	handler http.Handler
+	token   string
+	cookies map[string]*http.Cookie
+	csrf    string
+}
+
+func newTestEnv(t *testing.T, trustedProxies ...string) *testEnv {
+	t.Helper()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	token, err := EnsureSetupToken(ctx, st, st.DataDir())
+	if err != nil {
+		t.Fatalf("ensure token: %v", err)
+	}
+	prov := newTestProvider()
+	prov.instances["i-test-1"] = aliyun.InstanceInfo{RegionID: "cn-hangzhou", InstanceID: "i-test-1", Name: "主实例", Status: domain.StatusRunning, PublicIP: "203.0.113.10", CDTEligible: true, EligibilityReason: "ok"}
+	prov.instances["i-test-2"] = aliyun.InstanceInfo{RegionID: "cn-hangzhou", InstanceID: "i-test-2", Name: "第二台", Status: domain.StatusStopped, CDTEligible: true, EligibilityReason: "ok"}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	eng := engine.New(st, prov, nil, logger, 1)
+	assets := fstest.MapFS{
+		"index.html":  &fstest.MapFile{Data: []byte("<!doctype html><div id=root></div>")},
+		"assets/a.js": &fstest.MapFile{Data: []byte("console.log('ok')")},
+	}
+	srv := New(st, eng, prov, fs.FS(assets), logger, Config{TrustedProxies: trustedProxies})
+	return &testEnv{t: t, st: st, prov: prov, eng: eng, handler: srv.Handler(), token: token, cookies: map[string]*http.Cookie{}}
+}
+
+func (te *testEnv) do(method, path string, body any, withAuth bool, withCSRF bool) *httptest.ResponseRecorder {
+	te.t.Helper()
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			te.t.Fatalf("marshal: %v", err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	req.RemoteAddr = "192.0.2.10:12345"
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if withAuth {
+		for _, c := range te.cookies {
+			req.AddCookie(c)
+		}
+	}
+	if withCSRF && te.csrf != "" {
+		req.Header.Set("X-CSRF-Token", te.csrf)
+	}
+	rec := httptest.NewRecorder()
+	te.handler.ServeHTTP(rec, req)
+	for _, c := range rec.Result().Cookies() {
+		if c.MaxAge < 0 {
+			delete(te.cookies, c.Name)
+		} else {
+			te.cookies[c.Name] = c
+		}
+	}
+	return rec
+}
+
+func (te *testEnv) setup(mode string) {
+	te.t.Helper()
+	res := te.do(http.MethodPost, "/api/v1/setup", map[string]any{"token": te.token, "password": "password-12345", "mode": mode}, false, false)
+	if res.Code != http.StatusCreated {
+		te.t.Fatalf("setup status=%d body=%s", res.Code, res.Body.String())
+	}
+	var payload struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	_ = json.Unmarshal(res.Body.Bytes(), &payload)
+	te.csrf = payload.CSRFToken
+}
+
+func (te *testEnv) createAccount(ids []string) *httptest.ResponseRecorder {
+	te.t.Helper()
+	instances := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		instances = append(instances, map[string]any{
+			"instance_id": id, "stop_mode": domain.StopModeStopCharging, "guard_auto_stop": true,
+		})
+	}
+	return te.do(http.MethodPost, "/api/v1/accounts", map[string]any{
+		"name": "测试账号", "site_type": "china", "access_key_id": "AKID-TEST", "access_key_secret": "SECRET-TEST", "region_id": "cn-hangzhou",
+		"pool":      map[string]any{"quota_gb": 20, "warning_gb": 16, "stop_gb": 18, "guard_mode": "stop", "auto_recover": false},
+		"instances": instances,
+	}, true, true)
+}
+
+func decodeBody(t *testing.T, res *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode body %q: %v", res.Body.String(), err)
+	}
+	return out
+}
+
+func TestSetupLoginCSRFAndPublicProjection(t *testing.T) {
+	te := newTestEnv(t)
+
+	// Wrong setup token is rejected.
+	res := te.do(http.MethodPost, "/api/v1/setup", map[string]any{"token": "wrong", "password": "password-12345", "mode": "single"}, false, false)
+	if res.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong setup token: %d", res.Code)
+	}
+	// Missing setup token.
+	res = te.do(http.MethodPost, "/api/v1/setup", map[string]any{"password": "password-12345", "mode": "single"}, false, false)
+	if res.Code != http.StatusUnauthorized {
+		t.Fatalf("missing setup token: %d %s", res.Code, res.Body.String())
+	}
+	te.setup("single")
+	// Repeated setup is rejected.
+	res = te.do(http.MethodPost, "/api/v1/setup", map[string]any{"token": te.token, "password": "password-12345", "mode": "single"}, false, false)
+	if res.Code != http.StatusConflict {
+		t.Fatalf("repeat setup: %d", res.Code)
+	}
+	// Admin endpoints need authentication.
+	if res = te.do(http.MethodGet, "/api/v1/overview", nil, false, false); res.Code != http.StatusUnauthorized {
+		t.Fatalf("overview without auth: %d", res.Code)
+	}
+	// Mutations need CSRF.
+	res = te.do(http.MethodPut, "/api/v1/settings", map[string]any{"timezone": "Asia/Shanghai", "guard_interval_sec": 300, "billing_enabled": true, "notifications": map[string]any{}}, true, false)
+	if res.Code != http.StatusForbidden {
+		t.Fatalf("settings without csrf: %d %s", res.Code, res.Body.String())
+	}
+
+	// Single mode onboarding.
+	if res = te.createAccount([]string{"i-test-1"}); res.Code != http.StatusCreated {
+		t.Fatalf("create account: %d %s", res.Code, res.Body.String())
+	}
+	// Second instance in single mode is rejected.
+	if res = te.createAccount([]string{"i-test-2"}); res.Code != http.StatusConflict {
+		t.Fatalf("second account in single mode: %d %s", res.Code, res.Body.String())
+	}
+
+	// Public view disabled by default.
+	if res = te.do(http.MethodGet, "/api/public/v1/overview", nil, false, false); res.Code != http.StatusNotFound {
+		t.Fatalf("public overview should be disabled: %d", res.Code)
+	}
+	// Enable public view and public history.
+	res = te.do(http.MethodPut, "/api/v1/settings", map[string]any{
+		"timezone": "Asia/Shanghai", "public_enabled": true, "public_show_history": true, "guard_interval_sec": 300, "billing_enabled": true,
+		"notifications": map[string]any{},
+	}, true, true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("enable public: %d %s", res.Code, res.Body.String())
+	}
+
+	// Seed pool sample and history for the month.
+	now := time.Now().In(domain.BillingZone)
+	_ = te.st.SavePoolSample(context.Background(), 1, now.Format("2006-01"), 10.5, 52.5, now.Add(-time.Hour), map[string]float64{"cn-hangzhou": 10.5}, "auto")
+	_ = te.st.SavePoolSample(context.Background(), 1, now.Format("2006-01"), 10, 50, now, map[string]float64{"cn-hangzhou": 10}, "auto")
+
+	// Public overview must contain only the allowlisted fields and values.
+	res = te.do(http.MethodGet, "/api/public/v1/overview", nil, false, false)
+	if res.Code != http.StatusOK {
+		t.Fatalf("public overview: %d %s", res.Code, res.Body.String())
+	}
+	body := res.Body.String()
+	for _, forbidden := range []string{"AKID-TEST", "SECRET-TEST", "i-test-1", "cn-hangzhou", "warning_gb", "stop_gb", "guard_mode", "203.0.113.10", "public_ip", "account_name", "site_type", "billing"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("public overview leaked %q: %s", forbidden, body)
+		}
+	}
+	pub := decodeBody(t, res)
+	pools, ok := pub["pools"].([]any)
+	if !ok || len(pools) != 1 {
+		t.Fatalf("public pools: %#v", pub)
+	}
+	poolObj := pools[0].(map[string]any)
+	for key := range poolObj {
+		switch key {
+		case "id", "used_gb", "quota_gb", "percentage", "updated_at", "instances":
+		default:
+			t.Fatalf("unexpected public pool key %q", key)
+		}
+	}
+	if poolObj["percentage"] != float64(50) {
+		t.Fatalf("unexpected percentage: %v", poolObj["percentage"])
+	}
+	pubInstances := poolObj["instances"].([]any)
+	instObj := pubInstances[0].(map[string]any)
+	for key := range instObj {
+		switch key {
+		case "id", "name", "status":
+		default:
+			t.Fatalf("unexpected public instance key %q", key)
+		}
+	}
+	if instObj["name"] != "主实例" || instObj["status"] != domain.StatusRunning {
+		t.Fatalf("unexpected public instance: %#v", instObj)
+	}
+	// ETag conditional request.
+	etag := res.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing ETag")
+	}
+	cond := httptest.NewRequest(http.MethodGet, "/api/public/v1/overview", nil)
+	cond.RemoteAddr = "192.0.2.10:12345"
+	cond.Header.Set("If-None-Match", etag)
+	rec := httptest.NewRecorder()
+	te.handler.ServeHTTP(rec, cond)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("expected 304, got %d", rec.Code)
+	}
+
+	// Public history exposes only range and points, never thresholds.
+	publicPoolID := poolObj["id"].(string)
+	res = te.do(http.MethodGet, "/api/public/v1/history?pool="+publicPoolID, nil, false, false)
+	if res.Code != http.StatusOK {
+		t.Fatalf("public history: %d %s", res.Code, res.Body.String())
+	}
+	histBody := res.Body.String()
+	if strings.Contains(histBody, "warning_gb") || strings.Contains(histBody, "stop_gb") || strings.Contains(histBody, "quota_gb") {
+		t.Fatalf("public history leaked thresholds: %s", histBody)
+	}
+
+	// IP endpoint requires admin.
+	if res = te.do(http.MethodGet, "/api/v1/instances/1/network", nil, false, false); res.Code != http.StatusUnauthorized {
+		t.Fatalf("network without auth: %d", res.Code)
+	}
+	res = te.do(http.MethodGet, "/api/v1/instances/1/network", nil, true, false)
+	if res.Code != http.StatusOK {
+		t.Fatalf("network as admin: %d %s", res.Code, res.Body.String())
+	}
+	if !strings.Contains(res.Body.String(), "203.0.113.10") {
+		t.Fatalf("expected public ip: %s", res.Body.String())
+	}
+	// Admin overview must not include public IPs.
+	res = te.do(http.MethodGet, "/api/v1/overview", nil, true, false)
+	if res.Code != http.StatusOK {
+		t.Fatalf("admin overview: %d", res.Code)
+	}
+	if strings.Contains(res.Body.String(), "203.0.113.10") || strings.Contains(res.Body.String(), "SECRET-TEST") {
+		t.Fatalf("admin overview leaked network/secret: %s", res.Body.String())
+	}
+	// Admin overview must produce stable ETags between state changes so conditional polling gets 304.
+	adminETag := res.Header().Get("ETag")
+	if adminETag == "" {
+		t.Fatal("missing admin ETag")
+	}
+	condAdmin := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+	condAdmin.RemoteAddr = "192.0.2.10:12345"
+	condAdmin.Header.Set("If-None-Match", adminETag)
+	for _, c := range te.cookies {
+		condAdmin.AddCookie(c)
+	}
+	recAdmin := httptest.NewRecorder()
+	te.handler.ServeHTTP(recAdmin, condAdmin)
+	if recAdmin.Code != http.StatusNotModified {
+		t.Fatalf("expected admin 304 on unchanged state, got %d", recAdmin.Code)
+	}
+
+	// Logout then login with wrong/right password.
+	if res = te.do(http.MethodPost, "/api/v1/auth/logout", nil, true, true); res.Code != http.StatusOK {
+		t.Fatalf("logout: %d", res.Code)
+	}
+	if res = te.do(http.MethodGet, "/api/v1/overview", nil, true, false); res.Code != http.StatusUnauthorized {
+		t.Fatalf("overview after logout: %d", res.Code)
+	}
+	if res = te.do(http.MethodPost, "/api/v1/auth/login", map[string]any{"password": "wrong-password"}, false, false); res.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong login: %d", res.Code)
+	}
+	res = te.do(http.MethodPost, "/api/v1/auth/login", map[string]any{"password": "password-12345"}, false, false)
+	if res.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", res.Code, res.Body.String())
+	}
+	te.csrf = decodeBody(t, res)["csrf_token"].(string)
+}
+
+func TestMultiModeModeSwitchAndPasswordReset(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("multi")
+	if res := te.createAccount([]string{"i-test-1", "i-test-2"}); res.Code != http.StatusCreated {
+		t.Fatalf("create multi account: %d %s", res.Code, res.Body.String())
+	}
+	// An existing account can add the other CDT pool scope, but not a duplicate.
+	res := te.do(http.MethodPost, "/api/v1/accounts/1/pools", map[string]any{"scope": "international", "quota_gb": 200, "warning_gb": 160, "stop_gb": 180, "guard_mode": "stop"}, true, true)
+	if res.Code != http.StatusCreated {
+		t.Fatalf("create second pool: %d %s", res.Code, res.Body.String())
+	}
+	res = te.do(http.MethodPost, "/api/v1/accounts/1/pools", map[string]any{"scope": "international"}, true, true)
+	if res.Code != http.StatusConflict {
+		t.Fatalf("duplicate pool should conflict: %d %s", res.Code, res.Body.String())
+	}
+	// The extra pool can be deleted; the last remaining pool of an account cannot.
+	if res = te.do(http.MethodDelete, "/api/v1/pools/2", nil, true, true); res.Code != http.StatusOK {
+		t.Fatalf("delete extra pool: %d %s", res.Code, res.Body.String())
+	}
+	if res = te.do(http.MethodDelete, "/api/v1/pools/1", nil, true, true); res.Code != http.StatusConflict {
+		t.Fatalf("deleting last pool should conflict: %d %s", res.Code, res.Body.String())
+	}
+	// Switching to single with 2 instances fails.
+	res = te.do(http.MethodPost, "/api/v1/system/mode", map[string]any{"mode": "single"}, true, true)
+	if res.Code != http.StatusConflict {
+		t.Fatalf("mode switch should conflict: %d %s", res.Code, res.Body.String())
+	}
+	// Delete one instance, then switch succeeds.
+	if res = te.do(http.MethodDelete, "/api/v1/instances/2", nil, true, true); res.Code != http.StatusOK {
+		t.Fatalf("delete instance: %d %s", res.Code, res.Body.String())
+	}
+	res = te.do(http.MethodPost, "/api/v1/system/mode", map[string]any{"mode": "single"}, true, true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("mode switch: %d %s", res.Code, res.Body.String())
+	}
+	// CLI password reset revokes existing sessions.
+	ctx := context.Background()
+	// Re-login so we have a fresh session, then reset.
+	res = te.do(http.MethodPost, "/api/v1/auth/login", map[string]any{"password": "password-12345"}, false, false)
+	if res.Code != http.StatusOK {
+		t.Fatalf("login: %d", res.Code)
+	}
+	te.csrf = decodeBody(t, res)["csrf_token"].(string)
+	if res = te.do(http.MethodGet, "/api/v1/overview", nil, true, false); res.Code != http.StatusOK {
+		t.Fatalf("overview before reset: %d", res.Code)
+	}
+	if err := te.st.ResetAdminPassword(ctx, "new-password-67890"); err != nil {
+		t.Fatalf("reset password: %v", err)
+	}
+	if res = te.do(http.MethodGet, "/api/v1/overview", nil, true, false); res.Code != http.StatusUnauthorized {
+		t.Fatalf("old session must be invalid after reset: %d", res.Code)
+	}
+	res = te.do(http.MethodPost, "/api/v1/auth/login", map[string]any{"password": "new-password-67890"}, false, false)
+	if res.Code != http.StatusOK {
+		t.Fatalf("login with new password: %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestTrustedProxyClientIP(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	defer st.Close()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	prov := newTestProvider()
+	eng := engine.New(st, prov, nil, logger, 1)
+	assets := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}}
+	// Untrusted remote: ignore X-Forwarded-For.
+	srv := New(st, eng, prov, fs.FS(assets), logger, Config{})
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "198.51.100.7:9999"
+	req.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if got := srv.clientIP(req); got != "198.51.100.7" {
+		t.Fatalf("untrusted proxy header was trusted: %s", got)
+	}
+	// Trusted remote: take first XFF entry.
+	srv2 := New(st, eng, prov, fs.FS(assets), logger, Config{TrustedProxies: []string{"127.0.0.1/32"}})
+	req2 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req2.RemoteAddr = "127.0.0.1:9999"
+	req2.Header.Set("X-Forwarded-For", "203.0.113.55, 127.0.0.1")
+	if got := srv2.clientIP(req2); got != "203.0.113.55" {
+		t.Fatalf("trusted proxy XFF not honored: %s", got)
+	}
+}

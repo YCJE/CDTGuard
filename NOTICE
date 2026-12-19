@@ -1,0 +1,12 @@
+CDT Guard is a derivative work based on CDT-Monitor
+(https://github.com/wang4386/CDT-Monitor, Copyright (c) 2026 青柠, MIT License).
+
+Reused components and patterns include the security helpers (AES-GCM and
+Argon2id), five-field cron parsing/window utilities, Aliyun RPC signing and
+response-parsing approach, SQLite WAL storage pattern, and notification channel
+design. The domain model, engine policy, public projection, HTTP API, CLI,
+installer, and frontend were rebuilt for the three-layer account/traffic-pool/
+instance architecture and guest-readonly public page described in the project
+design.
+
+The original MIT license text is retained in the LICENSE file.

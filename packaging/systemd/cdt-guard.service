@@ -1,0 +1,33 @@
+[Unit]
+Description=CDT Guard - Aliyun CDT traffic guard for ECS
+Documentation=https://github.com/YCJE/CDTMonitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cdt-guard
+Group=cdt-guard
+ExecStart=/opt/cdt-guard/bin/cdt-guard serve --config /etc/cdt-guard/config.toml
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+StateDirectory=cdt-guard
+StateDirectoryMode=0750
+UMask=0027
+
+# Hardening: the service only needs outbound HTTPS and its data directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/var/lib/cdt-guard
+
+[Install]
+WantedBy=multi-user.target

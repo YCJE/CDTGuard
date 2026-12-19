@@ -1,0 +1,529 @@
+package engine
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"cdtguard/internal/aliyun"
+	"cdtguard/internal/domain"
+	"cdtguard/internal/notify"
+	"cdtguard/internal/store"
+)
+
+type Engine struct {
+	store    *store.Store
+	provider aliyun.Provider
+	notifier *notify.Service
+	logger   *slog.Logger
+	workers  int
+	wake     chan struct{}
+	locks    sync.Map
+	now      func() time.Time
+}
+
+// ActionError carries an API-facing error code for instance actions and batches.
+type ActionError struct {
+	Code    string
+	Message string
+}
+
+func (e *ActionError) Error() string { return e.Message }
+
+func New(st *store.Store, provider aliyun.Provider, notifier *notify.Service, logger *slog.Logger, workers int) *Engine {
+	if workers <= 0 {
+		workers = 4
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if notifier == nil {
+		notifier = notify.New()
+	}
+	return &Engine{
+		store:    st,
+		provider: provider,
+		notifier: notifier,
+		logger:   logger,
+		workers:  workers,
+		wake:     make(chan struct{}, workers),
+		now:      time.Now,
+	}
+}
+
+// SetNow is used by tests to control time.
+func (e *Engine) SetNow(fn func() time.Time) { e.now = fn }
+
+func (e *Engine) Start(ctx context.Context) {
+	for i := 0; i < e.workers; i++ {
+		go e.jobWorker(ctx)
+	}
+	go e.notificationWorker(ctx)
+	go e.schedulerLoop(ctx)
+}
+
+func (e *Engine) signal() {
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) lockFor(key string) func() {
+	value, _ := e.locks.LoadOrStore(key, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (e *Engine) poolLock(poolID int64) func() {
+	return e.lockFor(fmt.Sprintf("pool:%d", poolID))
+}
+
+func (e *Engine) enqueue(ctx context.Context, job domain.Job) (domain.Job, bool, error) {
+	created, isNew, err := e.store.EnqueueJob(ctx, job)
+	if err == nil && isNew {
+		e.signal()
+	}
+	return created, isNew, err
+}
+
+func (e *Engine) schedulerLoop(ctx context.Context) {
+	e.runTick(ctx)
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			e.runTick(ctx)
+		}
+	}
+}
+
+func (e *Engine) runTick(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := e.Tick(ctx, e.now()); err != nil && !errors.Is(err, context.Canceled) {
+		e.logger.Error("scheduler tick failed", "error", err)
+	}
+}
+
+// Tick scans configuration and enqueues due work. It is exported for tests.
+func (e *Engine) Tick(ctx context.Context, now time.Time) error {
+	settings, err := e.store.GetSettings(ctx)
+	if err != nil {
+		return err
+	}
+	accounts, err := e.store.ListAccounts(ctx)
+	if err != nil {
+		return err
+	}
+	pools, err := e.store.ListPools(ctx)
+	if err != nil {
+		return err
+	}
+	instances, err := e.store.ListInstances(ctx)
+	if err != nil {
+		return err
+	}
+	poolRTs, err := e.store.ListPoolRuntimes(ctx)
+	if err != nil {
+		return err
+	}
+	instRTs, err := e.store.ListInstanceRuntimes(ctx)
+	if err != nil {
+		return err
+	}
+	month := now.In(domain.BillingZone).Format("2006-01")
+	latches, err := e.store.ListLatchesForMonth(ctx, month)
+	if err != nil {
+		return err
+	}
+	interval := time.Duration(settings.GuardIntervalSec) * time.Second
+	if interval < 60*time.Second {
+		interval = 300 * time.Second
+	}
+
+	// 1. Pool traffic/status monitoring.
+	for _, pool := range pools {
+		if active, _ := e.store.HasActiveJob(ctx, domain.JobMonitorPool, 0, pool.ID, 0); active {
+			continue
+		}
+		if active, _ := e.store.HasActiveJob(ctx, domain.JobRefreshPool, 0, pool.ID, 0); active {
+			continue
+		}
+		rt := poolRTs[pool.ID]
+		due := rt.LastAttemptAt == nil || !now.Before(rt.LastAttemptAt.Add(interval))
+		if !due {
+			continue
+		}
+		key := fmt.Sprintf("monitor:%d:%d", pool.ID, now.Unix()/int64(interval.Seconds()))
+		if _, _, err = e.enqueue(ctx, domain.Job{Type: domain.JobMonitorPool, AccountID: pool.AccountID, PoolID: pool.ID, UniqueKey: key}); err != nil {
+			e.logger.Error("enqueue monitor failed", "pool_id", pool.ID, "error", err)
+		}
+	}
+
+	// 2. Billing refresh (6h cadence, on-demand manual refresh has its own endpoint).
+	if settings.BillingEnabled {
+		for _, acc := range accounts {
+			if active, _ := e.store.HasActiveJob(ctx, domain.JobBillingRefresh, acc.ID, 0, 0); active {
+				continue
+			}
+			last, _ := e.store.BillingLastAttempt(ctx, acc.ID)
+			if last != nil && now.Before(last.Add(6*time.Hour)) {
+				continue
+			}
+			_ = e.store.MarkBillingAttempt(ctx, acc.ID, now)
+			key := fmt.Sprintf("billing:%d:%d", acc.ID, now.Unix()/int64((6*time.Hour).Seconds()))
+			if _, _, err = e.enqueue(ctx, domain.Job{Type: domain.JobBillingRefresh, AccountID: acc.ID, UniqueKey: key}); err != nil {
+				e.logger.Error("enqueue billing failed", "account_id", acc.ID, "error", err)
+			}
+		}
+	}
+
+	// 3. Quick status refresh while an instance is transitioning.
+	for _, inst := range instances {
+		rt, ok := instRTs[inst.ID]
+		if !ok || (rt.Status != domain.StatusStarting && rt.Status != domain.StatusStopping) {
+			continue
+		}
+		if rt.StatusUpdatedAt != nil && now.Sub(*rt.StatusUpdatedAt) < 12*time.Second {
+			continue
+		}
+		if active, _ := e.store.HasActiveJob(ctx, domain.JobRefreshStatus, 0, inst.PoolID, inst.ID); active {
+			continue
+		}
+		key := fmt.Sprintf("status:%d:%d", inst.ID, now.Unix()/12)
+		if _, _, err = e.enqueue(ctx, domain.Job{Type: domain.JobRefreshStatus, PoolID: inst.PoolID, InstanceID: inst.ID, UniqueKey: key}); err != nil {
+			e.logger.Error("enqueue status refresh failed", "instance_id", inst.ID, "error", err)
+		}
+	}
+
+	loc, err := time.LoadLocation(settings.Timezone)
+	if err != nil {
+		loc = domain.BillingZone
+	}
+	poolByID := make(map[int64]domain.TrafficPool, len(pools))
+	for _, p := range pools {
+		poolByID[p.ID] = p
+	}
+
+	// 4. Schedules and keepalive.
+	for _, inst := range instances {
+		pool, exists := poolByID[inst.PoolID]
+		if !exists {
+			continue
+		}
+		rtPool := poolRTs[inst.PoolID]
+		stale := poolIsStale(rtPool, now, settings.GuardIntervalSec)
+		latched := latchActive(latches, inst.PoolID)
+
+		scheduledStart := false
+		if action, ok := dueScheduledAction(inst, now, loc); ok {
+			claimed, claimErr := e.store.ClaimActionEvent(ctx, action.EventKey, pool.ID, inst.ID, "schedule_"+action.Action, month, action.Action)
+			if claimErr != nil {
+				e.logger.Error("claim schedule event failed", "error", claimErr)
+			} else if claimed {
+				payload, _ := json.Marshal(actionPayload{InstanceID: inst.ID, Action: action.Action, Source: domain.SourceSchedule})
+				_, created, enqErr := e.enqueue(ctx, domain.Job{
+					Type: domain.JobInstanceAction, PoolID: pool.ID, InstanceID: inst.ID,
+					Payload: string(payload), UniqueKey: action.EventKey,
+				})
+				if enqErr != nil {
+					_ = e.store.DeleteActionEvent(ctx, action.EventKey)
+					e.logger.Error("enqueue scheduled action failed", "instance_id", inst.ID, "error", enqErr)
+				} else if created && action.Action == domain.ActionStart {
+					scheduledStart = true
+				}
+			}
+		}
+		if scheduledStart {
+			continue
+		}
+
+		rtInst, ok := instRTs[inst.ID]
+		if !ok {
+			continue
+		}
+		if !inst.KeepAliveEnabled || inst.ManualHold || latched || stale || rtInst.Status != domain.StatusStopped {
+			continue
+		}
+		if !runningWindowOpen(inst, now, loc) {
+			continue
+		}
+		if rtInst.KeepAliveNextAt != nil && now.Before(*rtInst.KeepAliveNextAt) {
+			continue
+		}
+		key := fmt.Sprintf("keepalive:%d:%s", inst.ID, now.UTC().Format("200601021504"))
+		claimed, claimErr := e.store.ClaimActionEvent(ctx, key, pool.ID, inst.ID, "keepalive", month, "")
+		if claimErr != nil || !claimed {
+			continue
+		}
+		if active, _ := e.store.HasActiveJob(ctx, domain.JobInstanceAction, 0, 0, inst.ID); active {
+			_ = e.store.DeleteActionEvent(ctx, key)
+			continue
+		}
+		payload, _ := json.Marshal(actionPayload{InstanceID: inst.ID, Action: domain.ActionStart, Source: domain.SourceKeepAlive})
+		if _, _, enqErr := e.enqueue(ctx, domain.Job{
+			Type: domain.JobInstanceAction, PoolID: pool.ID, InstanceID: inst.ID, Payload: string(payload), UniqueKey: key,
+		}); enqErr != nil {
+			_ = e.store.DeleteActionEvent(ctx, key)
+			e.logger.Error("enqueue keepalive failed", "instance_id", inst.ID, "error", enqErr)
+		}
+	}
+	return nil
+}
+
+// ---------- workers ----------
+
+func (e *Engine) jobWorker(ctx context.Context) {
+	ticker := time.NewTicker(700 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.wake:
+		case <-ticker.C:
+		}
+		for {
+			job, err := e.store.ClaimJob(ctx)
+			if errors.Is(err, sql.ErrNoRows) {
+				break
+			}
+			if err != nil {
+				if ctx.Err() == nil {
+					e.logger.Error("claim job failed", "error", err)
+				}
+				break
+			}
+			e.processJob(ctx, *job)
+		}
+	}
+}
+
+func (e *Engine) processJob(ctx context.Context, job domain.Job) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			e.logger.Error("job panic", "job_id", job.ID, "type", job.Type, "panic", recovered)
+			_ = e.store.FailJob(context.Background(), job.ID, fmt.Sprintf("internal error: %v", recovered))
+		}
+	}()
+	var result string
+	var err error
+	switch job.Type {
+	case domain.JobMonitorPool:
+		result, err = e.runMonitorPool(ctx, job, "auto")
+	case domain.JobRefreshPool:
+		result, err = e.runMonitorPool(ctx, job, "manual")
+	case domain.JobRefreshStatus:
+		result, err = e.runRefreshStatus(ctx, job)
+	case domain.JobInstanceAction:
+		result, err = e.runActionJob(ctx, job)
+	case domain.JobBatch:
+		result, err = e.runBatchJob(ctx, job)
+	case domain.JobBillingRefresh:
+		result, err = e.runBillingJob(ctx, job)
+	case domain.JobTestNotification:
+		result, err = e.runTestNotificationJob(ctx, job)
+	default:
+		err = fmt.Errorf("unknown job type %q", job.Type)
+	}
+	if err != nil {
+		_ = e.store.FailJob(ctx, job.ID, err.Error())
+		return
+	}
+	_ = e.store.CompleteJob(ctx, job.ID, result)
+}
+
+// ---------- notifications ----------
+
+func (e *Engine) emitEvent(ctx context.Context, settings *domain.Settings, ev domain.Event, notifyOutbox bool) {
+	if ev.Severity == "" {
+		ev.Severity = "info"
+	}
+	if ev.Fields == nil {
+		ev.Fields = map[string]string{}
+	}
+	if _, err := e.store.AddEvent(ctx, ev); err != nil {
+		e.logger.Error("add event failed", "error", err)
+	}
+	if !notifyOutbox {
+		return
+	}
+	if settings == nil {
+		if s, err := e.store.GetSettings(ctx); err == nil {
+			settings = &s
+		}
+	}
+	if settings == nil {
+		return
+	}
+	channels := notify.EnabledChannels(settings.Notifications)
+	if len(channels) == 0 {
+		return
+	}
+	ne := domain.NotificationEvent{
+		Type: ev.Type, Title: ev.Title, Summary: ev.Message, PoolID: ev.PoolID, InstanceID: ev.InstanceID,
+		Fields: ev.Fields, CreatedAt: e.now().UTC(),
+	}
+	if err := e.store.AddOutbox(ctx, ne, channels); err != nil {
+		e.logger.Error("add notification outbox failed", "error", err)
+		return
+	}
+	e.signal()
+}
+
+func (e *Engine) notificationWorker(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.wake:
+		case <-ticker.C:
+		}
+		for {
+			item, err := e.store.ClaimOutbox(ctx)
+			if errors.Is(err, sql.ErrNoRows) {
+				break
+			}
+			if err != nil {
+				if ctx.Err() == nil {
+					e.logger.Error("claim outbox failed", "error", err)
+				}
+				break
+			}
+			var event domain.NotificationEvent
+			if unmarshalErr := json.Unmarshal([]byte(item.Payload), &event); unmarshalErr != nil {
+				_ = e.store.FailOutbox(ctx, *item, "invalid payload: "+unmarshalErr.Error())
+				continue
+			}
+			settings, cfgErr := e.store.GetSettings(ctx)
+			if cfgErr != nil {
+				_ = e.store.FailOutbox(ctx, *item, cfgErr.Error())
+				continue
+			}
+			sendCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			sendErr := e.notifier.Send(sendCtx, item.Channel, event, settings.Notifications)
+			cancel()
+			if sendErr != nil {
+				_ = e.store.FailOutbox(ctx, *item, sendErr.Error())
+				continue
+			}
+			_ = e.store.CompleteOutbox(ctx, item.ID)
+		}
+	}
+}
+
+// ---------- test notification job ----------
+
+func (e *Engine) EnqueueTestNotification(ctx context.Context, channel string) (domain.Job, error) {
+	switch channel {
+	case domain.ChannelEmail, domain.ChannelTelegram, domain.ChannelWebhook:
+	default:
+		return domain.Job{}, &ActionError{Code: "invalid_channel", Message: "不支持的通知渠道"}
+	}
+	payload, _ := json.Marshal(map[string]string{"channel": channel})
+	job, _, err := e.enqueue(ctx, domain.Job{Type: domain.JobTestNotification, Payload: string(payload)})
+	return job, err
+}
+
+func (e *Engine) runTestNotificationJob(ctx context.Context, job domain.Job) (string, error) {
+	var payload struct {
+		Channel string `json:"channel"`
+	}
+	if err := json.Unmarshal([]byte(job.Payload), &payload); err != nil {
+		return "", err
+	}
+	settings, err := e.store.GetSettings(ctx)
+	if err != nil {
+		return "", err
+	}
+	event := domain.NotificationEvent{
+		Type: "test", Title: "CDT Guard 测试通知", Summary: "这是一条来自 CDT Guard 的测试通知，说明当前渠道配置可用。",
+		Fields: map[string]string{"时间": e.now().In(domain.BillingZone).Format("2006-01-02 15:04:05")}, CreatedAt: e.now().UTC(),
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := e.notifier.Send(sendCtx, payload.Channel, event, settings.Notifications); err != nil {
+		return "", err
+	}
+	return "测试通知已发送", nil
+}
+
+// ---------- billing ----------
+
+func (e *Engine) EnqueueBillingRefresh(ctx context.Context, accountID int64) ([]domain.Job, error) {
+	accounts, err := e.store.ListAccounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := e.now()
+	jobs := make([]domain.Job, 0)
+	for _, acc := range accounts {
+		if accountID > 0 && acc.ID != accountID {
+			continue
+		}
+		if active, _ := e.store.HasActiveJob(ctx, domain.JobBillingRefresh, acc.ID, 0, 0); active {
+			continue
+		}
+		last, _ := e.store.BillingLastAttempt(ctx, acc.ID)
+		if last != nil && now.Sub(*last) < 10*time.Minute {
+			continue
+		}
+		_ = e.store.MarkBillingAttempt(ctx, acc.ID, now)
+		key := fmt.Sprintf("billing_manual:%d:%d", acc.ID, now.Unix()/600)
+		job, _, enqErr := e.enqueue(ctx, domain.Job{Type: domain.JobBillingRefresh, AccountID: acc.ID, UniqueKey: key})
+		if enqErr != nil {
+			return jobs, enqErr
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, nil
+}
+
+func (e *Engine) runBillingJob(ctx context.Context, job domain.Job) (string, error) {
+	acc, err := e.store.GetAccount(ctx, job.AccountID)
+	if err != nil {
+		return "", err
+	}
+	cred := aliyun.Credentials{SiteType: acc.SiteType, AccessKeyID: acc.AccessKeyID, AccessKeySecret: acc.AccessKeySecret}
+	cycle := e.now().In(domain.BillingZone).Format("2006-01")
+	now := e.now()
+	var errs []string
+	if balance, balErr := e.provider.GetBalance(ctx, cred); balErr != nil {
+		_ = e.store.SaveBillingError(ctx, acc.ID, "balance", "", balErr.Error())
+		errs = append(errs, "余额: "+balErr.Error())
+	} else {
+		_ = e.store.SaveBillingSuccess(ctx, acc.ID, "balance", "", map[string]any{"amount": balance.Amount, "currency": balance.Currency}, now)
+	}
+	if bills, billErr := e.provider.GetInstanceBills(ctx, cred, cycle); billErr != nil {
+		_ = e.store.SaveBillingError(ctx, acc.ID, "instance_bill", cycle, billErr.Error())
+		errs = append(errs, "实例账单: "+billErr.Error())
+	} else {
+		_ = e.store.SaveBillingSuccess(ctx, acc.ID, "instance_bill", cycle, map[string]any{"costs": bills.ByItem, "currency": bills.Currency}, now)
+	}
+	if cdt, cdtErr := e.provider.GetCDTBill(ctx, cred, cycle); cdtErr != nil {
+		_ = e.store.SaveBillingError(ctx, acc.ID, "cdt_bill", cycle, cdtErr.Error())
+		errs = append(errs, "CDT账单: "+cdtErr.Error())
+	} else {
+		_ = e.store.SaveBillingSuccess(ctx, acc.ID, "cdt_bill", cycle, map[string]any{"total": cdt.Total, "currency": cdt.Currency}, now)
+	}
+	if len(errs) == 3 {
+		return "", errors.New(strings.Join(errs, "; "))
+	}
+	if len(errs) > 0 {
+		return "账单部分刷新失败: " + strings.Join(errs, "; "), nil
+	}
+	return "账单已刷新", nil
+}
