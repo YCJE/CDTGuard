@@ -1,7 +1,7 @@
 # CDT Guard
 
-[![CI](https://github.com/YCJE/CDTMonitor/actions/workflows/ci.yml/badge.svg)](https://github.com/YCJE/CDTMonitor/actions/workflows/ci.yml)
-[![Release](https://github.com/YCJE/CDTMonitor/actions/workflows/release.yml/badge.svg)](https://github.com/YCJE/CDTMonitor/actions/workflows/release.yml)
+[![CI](https://github.com/YCJE/CDTGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/YCJE/CDTGuard/actions/workflows/ci.yml)
+[![Release](https://github.com/YCJE/CDTGuard/actions/workflows/release.yml/badge.svg)](https://github.com/YCJE/CDTGuard/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 阿里云 **CDT 流量守卫**与 **ECS 自动化管理面板**。用一个静态 Go 二进制 + 内嵌前端 + SQLite，完成流量监控、阈值熔断停机、定时开关机、抢占式保活、批量管理、费用账单与公开只读状态页。
@@ -62,18 +62,18 @@
 
 ## 快速安装
 
-支持 Linux + systemd、`amd64` / `arm64`。发布页：[Releases](https://github.com/YCJE/CDTMonitor/releases)。
+支持 Linux + systemd、`amd64` / `arm64`。发布页：[Releases](https://github.com/YCJE/CDTGuard/releases)。
 
 ### 一键安装（单机模式）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YCJE/CDTMonitor/main/scripts/install.sh | sudo bash -s -- --mode single
+curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- --mode single
 ```
 
 ### 一键安装（多机模式）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YCJE/CDTMonitor/main/scripts/install.sh | sudo bash -s -- --mode multi
+curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- --mode multi
 ```
 
 安装脚本会：
@@ -111,7 +111,7 @@ sudo bash install.sh --help
 | `--uninstall` | 停止并移除服务与二进制，保留数据与配置 |
 | `--purge` | 与 `--uninstall` 一起使用，同时删除数据与配置 |
 
-可用环境变量：`CDT_GUARD_REPO`（默认 `YCJE/CDTMonitor`）、`CDT_GUARD_VERSION`、`CDT_GUARD_DOWNLOAD_BASE`、`CDT_GUARD_ALLOW_UNVERIFIED`（仅本地 `--from-file` 调试用，不推荐）。
+可用环境变量：`CDT_GUARD_REPO`（默认 `YCJE/CDTGuard`）、`CDT_GUARD_VERSION`、`CDT_GUARD_DOWNLOAD_BASE`、`CDT_GUARD_ALLOW_UNVERIFIED`（仅本地 `--from-file` 调试用，不推荐）。
 
 ## 反向代理与 HTTPS
 
@@ -423,7 +423,7 @@ trusted_proxies = []
 重新执行安装脚本即可升级到最新 Release：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YCJE/CDTMonitor/main/scripts/install.sh | sudo bash -s -- --mode single
+curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- --mode single
 ```
 
 或指定版本：

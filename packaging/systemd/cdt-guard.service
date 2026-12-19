@@ -1,6 +1,6 @@
 [Unit]
 Description=CDT Guard - Aliyun CDT traffic guard for ECS
-Documentation=https://github.com/YCJE/CDTMonitor
+Documentation=https://github.com/YCJE/CDTGuard
 After=network-online.target
 Wants=network-online.target
 

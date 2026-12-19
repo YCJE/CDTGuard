@@ -2,7 +2,7 @@
 # CDT Guard — one-click installer for Linux + systemd (amd64 / arm64)
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/YCJE/CDTMonitor/main/scripts/install.sh | sudo bash -s -- --mode single
+#   curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- --mode single
 #   sudo ./install.sh --mode multi
 #   sudo ./install.sh --from-file ./cdt-guard_1.0.0_linux_amd64.tar.gz --sha256 <hex> --mode single
 #   sudo ./install.sh --uninstall [--purge]
@@ -32,7 +32,7 @@ CONFIG_DIR="/etc/cdt-guard"
 CONFIG_FILE="${CONFIG_DIR}/config.toml"
 UNIT_FILE="/etc/systemd/system/${SERVICE}"
 BACKUP_DIR="/var/backups/cdt-guard"
-REPO="${CDT_GUARD_REPO:-YCJE/CDTMonitor}"
+REPO="${CDT_GUARD_REPO:-YCJE/CDTGuard}"
 VERSION="${CDT_GUARD_VERSION:-latest}"
 DOWNLOAD_BASE="${CDT_GUARD_DOWNLOAD_BASE:-}"
 ALLOW_UNVERIFIED="${CDT_GUARD_ALLOW_UNVERIFIED:-0}"
@@ -65,7 +65,7 @@ Options:
   -h, --help               Show this help
 
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/YCJE/CDTMonitor/main/scripts/install.sh | sudo bash -s -- --mode single
+  curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- --mode single
   sudo bash install.sh --mode multi --trusted-proxy 127.0.0.1/32
   sudo bash install.sh --uninstall
 EOF
@@ -322,7 +322,7 @@ log "installed ${BIN} (${ARCHIVE_NAME})"
 cat > "$UNIT_FILE" <<'EOF'
 [Unit]
 Description=CDT Guard - Aliyun CDT traffic guard for ECS
-Documentation=https://github.com/YCJE/CDTMonitor
+Documentation=https://github.com/YCJE/CDTGuard
 After=network-online.target
 Wants=network-online.target
 
