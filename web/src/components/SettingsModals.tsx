@@ -537,7 +537,8 @@ export function CreatePoolModal({ open, account, existingScopes, onClose, onCrea
 // ---------- Add instance to pool ----------
 
 export function AddInstanceModal({ open, pool, existingCloudIDs, onClose, onAdded }: { open: boolean; pool: PoolView | null; existingCloudIDs: string[]; onClose: () => void; onAdded: () => void }) {
-  const { toast } = useApp()
+  const { toast, settings } = useApp()
+  const singleMode = settings?.panel_mode === 'single'
   const [regionID, setRegionID] = useState('cn-hangzhou')
   const [discovering, setDiscovering] = useState(false)
   const [instances, setInstances] = useState<DiscoveredInstance[] | null>(null)
@@ -641,7 +642,16 @@ export function AddInstanceModal({ open, pool, existingCloudIDs, onClose, onAdde
             const active = Boolean(selected[inst.instance_id])
             return (
               <button type="button" key={inst.instance_id} className={`discover-item${active ? ' is-selected' : ''}${disabled ? ' is-disabled' : ''}`} disabled={disabled}
-                onClick={() => setSelected((current) => { const next = { ...current }; if (next[inst.instance_id]) delete next[inst.instance_id]; else next[inst.instance_id] = inst; return next })}>
+                onClick={() => setSelected((current) => {
+                  if (singleMode) {
+                    if (current[inst.instance_id]) return {}
+                    return { [inst.instance_id]: inst }
+                  }
+                  const next = { ...current }
+                  if (next[inst.instance_id]) delete next[inst.instance_id]
+                  else next[inst.instance_id] = inst
+                  return next
+                })}>
                 <span className={`checkbox${active ? ' is-checked' : ''}`}>{active && <Check size={13} />}</span>
                 <span className="discover-item__main">
                   <strong>{inst.name || inst.instance_id}</strong><code>{inst.instance_id}</code>
@@ -670,14 +680,16 @@ export function NetworkModal({ open, instance, onClose }: { open: boolean; insta
 
   useEffect(() => {
     if (!open || !instance) return
+    let cancelled = false
     setData(null)
     setError('')
     setRevealed(true)
     setLoading(true)
     apiGet<InstanceNetwork>(`/api/v1/instances/${instance.id}/network`, { fresh: true })
-      .then((res) => setData(res))
-      .catch((err) => setError(errorMessage(err)))
-      .finally(() => setLoading(false))
+      .then((res) => { if (!cancelled) setData(res) })
+      .catch((err) => { if (!cancelled) setError(errorMessage(err)) })
+      .finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
   }, [open, instance])
 
   if (!instance) return null

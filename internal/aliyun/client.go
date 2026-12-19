@@ -279,14 +279,42 @@ func (c *Client) GetInstances(ctx context.Context, cred Credentials, region stri
 	if len(instanceIDs) == 0 {
 		return c.DiscoverInstances(ctx, cred, region)
 	}
-	result, err := c.call(ctx, cred.AccessKeyID, cred.AccessKeySecret, region, "ecs."+region+".aliyuncs.com", "2014-05-26", "DescribeInstances", map[string]string{
-		"RegionId":   region,
-		"InstanceIds": mustJSON(instanceIDs),
-	})
-	if err != nil {
-		return nil, err
+	const chunkSize = 100
+	var all []InstanceInfo
+	for start := 0; start < len(instanceIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(instanceIDs) {
+			end = len(instanceIDs)
+		}
+		chunk := instanceIDs[start:end]
+		seenTokens := map[string]bool{}
+		nextToken := ""
+		for page := 0; page < 10; page++ {
+			params := map[string]string{
+				"RegionId":    region,
+				"InstanceIds": mustJSON(chunk),
+				"MaxResults":  "100",
+			}
+			if nextToken != "" {
+				params["NextToken"] = nextToken
+			}
+			result, err := c.call(ctx, cred.AccessKeyID, cred.AccessKeySecret, region, "ecs."+region+".aliyuncs.com", "2014-05-26", "DescribeInstances", params)
+			if err != nil {
+				return nil, err
+			}
+			all = append(all, parseInstances(result, region)...)
+			token := stringValue(result["NextToken"])
+			if token == "" {
+				break
+			}
+			if token == nextToken || seenTokens[token] {
+				return nil, errors.New("aliyun DescribeInstances repeated NextToken")
+			}
+			seenTokens[token] = true
+			nextToken = token
+		}
 	}
-	return parseInstances(result, region), nil
+	return all, nil
 }
 
 func mustJSON(v any) string {
@@ -417,8 +445,8 @@ func (c *Client) ControlInstance(ctx context.Context, cred Credentials, region, 
 // ---------- BSS billing ----------
 
 type bssEndpoint struct {
-	region string
-	host   string
+	region   string
+	host     string
 	currency string
 }
 

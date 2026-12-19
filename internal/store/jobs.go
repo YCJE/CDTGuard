@@ -287,3 +287,33 @@ func (s *Store) MarkBillingAttempt(ctx context.Context, accountID int64, at time
 		ON CONFLICT(account_id) DO UPDATE SET last_attempt_at=excluded.last_attempt_at`, accountID, unix(at))
 	return err
 }
+
+// PruneRuntimeData removes historical operational rows that are no longer needed.
+// Traffic rollups keep a longer window than operational job/outbox records.
+func (s *Store) PruneRuntimeData(ctx context.Context, now time.Time) error {
+	const day = int64(86400)
+	nowUnix := unix(now)
+	hourCutoff := now.In(domain.BillingZone).AddDate(0, -13, 0).Format("2006-01")
+	dayCutoff := now.In(domain.BillingZone).AddDate(0, -24, 0).Format("2006-01")
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		steps := []struct {
+			query string
+			arg   any
+		}{
+			{`DELETE FROM jobs WHERE status IN ('completed','failed') AND COALESCE(finished_at, updated_at) < ?`, nowUnix - 14*day},
+			{`DELETE FROM notification_outbox WHERE status IN ('completed','failed') AND updated_at < ?`, nowUnix - 14*day},
+			{`DELETE FROM sessions WHERE expires_at <= ?`, nowUnix},
+			{`DELETE FROM action_events WHERE created_at < ?`, nowUnix - 60*day},
+			{`DELETE FROM events WHERE created_at < ?`, nowUnix - 180*day},
+			{`DELETE FROM audit_logs WHERE created_at < ?`, nowUnix - 365*day},
+			{`DELETE FROM traffic_hourly WHERE billing_month < ?`, hourCutoff},
+			{`DELETE FROM traffic_daily WHERE billing_month < ?`, dayCutoff},
+		}
+		for _, step := range steps {
+			if _, err := tx.ExecContext(ctx, step.query, step.arg); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

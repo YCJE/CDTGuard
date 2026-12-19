@@ -247,7 +247,7 @@ sudo cdt-guard-setup-token --rotate
 
 - 单机 → 多机随时允许，不改动任何数据。
 - 多机 → 单机要求当前恰好 1 个活跃流量池和 1 个活跃实例，否则返回冲突并提示先移除多余配置。
-- 单机模式下添加第二个账号/流量池/实例会被拒绝。
+- 单机模式下添加第二个账号/流量池/实例会被拒绝；若删除了唯一实例，可在该可见流量池中重新添加 1 个实例。
 - 同一账号在**多机模式**下可再添加另一个区域的流量池（中国内地 / 非中国内地各一个），然后向该池添加实例。
 - 删除账号会同时从面板移除其所有流量池与实例（含计划、保活、熔断监控）；删除账号下最后一个流量池会被拒绝，应改用“删除账号”。
 
@@ -403,14 +403,17 @@ trusted_proxies = []
 | `master.key` | 32 字节主密钥，用于解密 AccessKey Secret 与通知凭据（`0600`） |
 | `setup.token` | 未初始化时的一次性令牌，初始化成功后自动删除 |
 
-**备份时必须同时保存 `data.sqlite*` 与 `master.key`**。丢失 `master.key` 后，数据库中的已加密 Secret 无法恢复。建议定期备份整个 `/var/lib/cdt-guard` 目录并限制访问权限。
+**备份时必须同时保存 `data.sqlite*` 与 `master.key`**。丢失 `master.key` 后，数据库中的已加密 Secret 无法恢复；如果检测到 `data.sqlite` 已存在但 `master.key` 缺失，服务会拒绝启动并提示从备份恢复，而不是静默生成新密钥。建议定期备份整个 `/var/lib/cdt-guard` 目录并限制访问权限。
 
 ### 数据与历史保留
 
 - 原始流量采样：最近 14 天（按轮询写入，自动清理更早数据）；
-- 小时聚合：按账期保存，支持“本月”趋势；
-- 日聚合：随采样写入，为后续扩展保留；
+- 小时聚合：保留约 13 个月，支持“本月”趋势；
+- 日聚合：保留约 24 个月；
 - 历史接口支持 `24h` 与 `month` 范围，返回前降采样到最多约 360 个点；
+- 历史月份数据即使小时聚合缺失，也会回退展示当前运行态最新采样；
+- 已完成/失败的 Job 与通知 Outbox：保留 14 天；
+- 幂等动作记录：保留 60 天；系统事件：保留 180 天；审计日志：保留 365 天；
 - 不写逐轮心跳日志，只记录有意义的系统事件与审计操作，避免 SQLite 写放大。
 
 ## 升级、卸载与备份
@@ -426,7 +429,7 @@ curl -fsSL https://raw.githubusercontent.com/YCJE/CDTMonitor/main/scripts/instal
 或指定版本：
 
 ```bash
-sudo bash install.sh --version 1.0.0
+sudo bash install.sh --version 1.0.1
 ```
 
 升级流程：
@@ -464,7 +467,7 @@ cd web
 npm ci
 npm run build
 cd ..
-go build -trimpath -ldflags "-s -w -X main.version=1.0.0" -o cdt-guard ./cmd/cdt-guard
+go build -trimpath -ldflags "-s -w -X main.version=1.0.1" -o cdt-guard ./cmd/cdt-guard
 ./cdt-guard serve --data ./dev-data --listen 127.0.0.1:43210
 ```
 

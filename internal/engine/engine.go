@@ -26,6 +26,9 @@ type Engine struct {
 	wake     chan struct{}
 	locks    sync.Map
 	now      func() time.Time
+
+	batchMu         sync.Mutex
+	lastMaintenance time.Time
 }
 
 // ActionError carries an API-facing error code for instance actions and batches.
@@ -39,6 +42,9 @@ func (e *ActionError) Error() string { return e.Message }
 func New(st *store.Store, provider aliyun.Provider, notifier *notify.Service, logger *slog.Logger, workers int) *Engine {
 	if workers <= 0 {
 		workers = 4
+	}
+	if workers > 32 {
+		workers = 32
 	}
 	if logger == nil {
 		logger = slog.Default()
@@ -109,9 +115,18 @@ func (e *Engine) schedulerLoop(ctx context.Context) {
 }
 
 func (e *Engine) runTick(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	now := e.now()
+	if e.lastMaintenance.IsZero() || now.Sub(e.lastMaintenance) >= time.Hour {
+		e.lastMaintenance = now
+		maintCtx, maintCancel := context.WithTimeout(ctx, 60*time.Second)
+		if err := e.store.PruneRuntimeData(maintCtx, now); err != nil && !errors.Is(err, context.Canceled) {
+			e.logger.Error("runtime data maintenance failed", "error", err)
+		}
+		maintCancel()
+	}
+	tickCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	if err := e.Tick(ctx, e.now()); err != nil && !errors.Is(err, context.Canceled) {
+	if err := e.Tick(tickCtx, now); err != nil && !errors.Is(err, context.Canceled) {
 		e.logger.Error("scheduler tick failed", "error", err)
 	}
 }

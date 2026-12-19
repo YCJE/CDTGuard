@@ -101,6 +101,22 @@ func (s *Server) publicHistory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "not_found", "流量池不存在")
 		return
 	}
+	instances, err := s.store.ListInstances(r.Context())
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "history_failed", "读取历史数据失败")
+		return
+	}
+	visible := false
+	for _, inst := range instances {
+		if inst.PoolID == poolID {
+			visible = true
+			break
+		}
+	}
+	if !visible {
+		writeError(w, r, http.StatusNotFound, "not_found", "流量池不存在")
+		return
+	}
 	history, err := s.store.GetHistory(r.Context(), poolID, "month", time.Now())
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "history_failed", "读取历史数据失败")
@@ -278,6 +294,8 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", "单个账号最多选择 200 个实例")
 		return
 	}
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
 	settings, err := s.store.GetSettings(r.Context())
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "settings_failed", "读取设置失败")
@@ -346,8 +364,6 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 		infoByID[info.InstanceID] = info
 	}
 	now := time.Now().UTC()
-	warningAt := now
-	_ = warningAt
 	acc, err := s.store.CreateAccount(r.Context(), req.SiteType, req.Name, req.AccessKeyID, req.AccessKeySecret)
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) {
@@ -482,6 +498,8 @@ func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_id", "账号 ID 无效")
 		return
 	}
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
 	acc, err := s.store.GetAccount(r.Context(), id)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "not_found", "账号不存在")
@@ -539,6 +557,8 @@ func (s *Server) createPool(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_id", "账号 ID 无效")
 		return
 	}
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
 	acc, err := s.store.GetAccount(r.Context(), accountID)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "not_found", "云账号不存在")
@@ -621,6 +641,8 @@ func (s *Server) deletePool(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_id", "流量池 ID 无效")
 		return
 	}
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
 	pool, err := s.store.GetPool(r.Context(), id)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "not_found", "流量池不存在")
@@ -837,6 +859,8 @@ func (s *Server) addInstance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_id", "流量池 ID 无效")
 		return
 	}
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
 	pool, err := s.store.GetPool(r.Context(), poolID)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "not_found", "流量池不存在")
@@ -848,8 +872,15 @@ func (s *Server) addInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if settings.PanelMode == domain.PanelSingle {
-		writeError(w, r, http.StatusConflict, "single_mode_violation", "单机模式只能有 1 个实例，请先切换到多机模式")
-		return
+		existing, listErr := s.store.ListInstances(r.Context())
+		if listErr != nil {
+			writeError(w, r, http.StatusInternalServerError, "internal_error", "读取实例失败")
+			return
+		}
+		if len(existing) > 0 {
+			writeError(w, r, http.StatusConflict, "single_mode_violation", "单机模式只能有 1 个实例，请先切换到多机模式")
+			return
+		}
 	}
 	var req struct {
 		RegionID         string `json:"region_id"`
@@ -1049,6 +1080,8 @@ func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_id", "实例 ID 无效")
 		return
 	}
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
 	inst, err := s.store.GetInstance(r.Context(), id)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "not_found", "实例不存在")
@@ -1211,7 +1244,14 @@ func decodeOptionalJSON(r *http.Request, target any) error {
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(raw)))
 	decoder.DisallowUnknownFields()
-	return decoder.Decode(target)
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return errors.New("unexpected trailing JSON")
+	}
+	return nil
 }
 
 func mapActionError(w http.ResponseWriter, r *http.Request, err error) bool {

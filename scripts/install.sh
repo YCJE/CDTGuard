@@ -373,7 +373,8 @@ ln -sf "$BIN" /usr/local/bin/cdt-guard
 
 # ---------- start & health check ----------
 systemctl enable "$SERVICE" >/dev/null 2>&1 || true
-systemctl restart "$SERVICE"
+# Do not let a start failure bypass the rollback path below.
+systemctl restart "$SERVICE" >/dev/null 2>&1 || true
 
 HEALTHY=0
 for _ in $(seq 1 20); do

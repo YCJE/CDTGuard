@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -443,5 +444,80 @@ func TestTrustedProxyClientIP(t *testing.T) {
 	req2.Header.Set("X-Forwarded-For", "203.0.113.55, 127.0.0.1")
 	if got := srv2.clientIP(req2); got != "203.0.113.55" {
 		t.Fatalf("trusted proxy XFF not honored: %s", got)
+	}
+}
+
+func TestSingleModeCanReplaceOnlyInstance(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("single")
+	res := te.createAccount([]string{"i-test-1"})
+	if res.Code != http.StatusCreated {
+		t.Fatalf("create account: %d %s", res.Code, res.Body.String())
+	}
+	created := decodeBody(t, res)
+	poolID := int64(created["pool_id"].(float64))
+
+	ov := decodeBody(t, te.do(http.MethodGet, "/api/v1/overview", nil, true, false))
+	instances := ov["instances"].([]any)
+	if len(instances) != 1 {
+		t.Fatalf("expected 1 instance, got %#v", instances)
+	}
+	instID := int64(instances[0].(map[string]any)["id"].(float64))
+	if res = te.do(http.MethodDelete, "/api/v1/instances/"+strconv.FormatInt(instID, 10), nil, true, true); res.Code != http.StatusOK {
+		t.Fatalf("delete instance: %d %s", res.Code, res.Body.String())
+	}
+
+	addBody := map[string]any{
+		"region_id": "cn-hangzhou", "instance_id": "i-test-2", "name": "第二台",
+		"stop_mode": domain.StopModeStopCharging, "guard_auto_stop": true,
+	}
+	path := "/api/v1/pools/" + strconv.FormatInt(poolID, 10) + "/instances"
+	if res = te.do(http.MethodPost, path, addBody, true, true); res.Code != http.StatusCreated {
+		t.Fatalf("single mode should allow adding first instance after deletion: %d %s", res.Code, res.Body.String())
+	}
+	addBody["instance_id"] = "i-test-1"
+	if res = te.do(http.MethodPost, path, addBody, true, true); res.Code != http.StatusConflict {
+		t.Fatalf("single mode must reject a second instance: %d %s", res.Code, res.Body.String())
+	} else if code := decodeBody(t, res)["error"]; code != "single_mode_violation" {
+		t.Fatalf("unexpected error code: %v", code)
+	}
+}
+
+func TestPublicHistoryHiddenWhenPoolHasNoActiveInstances(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("multi")
+	res := te.createAccount([]string{"i-test-1"})
+	if res.Code != http.StatusCreated {
+		t.Fatalf("create account: %d %s", res.Code, res.Body.String())
+	}
+	poolID := int64(decodeBody(t, res)["pool_id"].(float64))
+	res = te.do(http.MethodPut, "/api/v1/settings", map[string]any{
+		"timezone": "Asia/Shanghai", "public_enabled": true, "public_show_history": true, "guard_interval_sec": 300, "billing_enabled": true,
+		"notifications": map[string]any{},
+	}, true, true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("enable public: %d %s", res.Code, res.Body.String())
+	}
+	ov := decodeBody(t, te.do(http.MethodGet, "/api/v1/overview", nil, true, false))
+	instID := int64(ov["instances"].([]any)[0].(map[string]any)["id"].(float64))
+	if res = te.do(http.MethodDelete, "/api/v1/instances/"+strconv.FormatInt(instID, 10), nil, true, true); res.Code != http.StatusOK {
+		t.Fatalf("delete instance: %d %s", res.Code, res.Body.String())
+	}
+	path := "/api/public/v1/history?pool=" + store.PublicPoolID(poolID)
+	if res = te.do(http.MethodGet, path, nil, false, false); res.Code != http.StatusNotFound {
+		t.Fatalf("public history should be hidden for empty pool: %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestJSONRejectsTrailingPayload(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("single")
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"password":"password-12345"}{"extra":true}`))
+	req.RemoteAddr = "192.0.2.10:12345"
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	te.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON must be rejected, got %d %s", rec.Code, rec.Body.String())
 	}
 }

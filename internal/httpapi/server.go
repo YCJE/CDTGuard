@@ -56,6 +56,8 @@ type Server struct {
 
 	loginMu    sync.Mutex
 	loginFails map[string][]time.Time
+
+	resourceMu sync.Mutex
 }
 
 type rateWindow struct {
@@ -314,7 +316,8 @@ func decodeJSON(r *http.Request, target any) error {
 	if err := decoder.Decode(target); err != nil {
 		return err
 	}
-	if decoder.More() {
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
 		return errors.New("unexpected trailing JSON")
 	}
 	return nil
@@ -343,7 +346,8 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Ready(r.Context()); err != nil {
-		writeError(w, r, http.StatusServiceUnavailable, "not_ready", err.Error())
+		s.logger.Error("readiness check failed", "error", err)
+		writeError(w, r, http.StatusServiceUnavailable, "not_ready", "数据库未就绪")
 		return
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{"status": "ready"})
@@ -399,6 +403,14 @@ func (s *Server) allowRate(key string, max int, window time.Duration) bool {
 	s.limitMu.Lock()
 	defer s.limitMu.Unlock()
 	now := time.Now()
+	if len(s.limits) > 2048 {
+		cutoff := now.Add(-30 * time.Minute)
+		for k, e := range s.limits {
+			if e == nil || e.start.Before(cutoff) {
+				delete(s.limits, k)
+			}
+		}
+	}
 	entry := s.limits[key]
 	if entry == nil || now.Sub(entry.start) >= window {
 		s.limits[key] = &rateWindow{start: now, count: 1}
@@ -415,12 +427,23 @@ func (s *Server) loginLocked(ip string) bool {
 	s.loginMu.Lock()
 	defer s.loginMu.Unlock()
 	cutoff := time.Now().Add(-15 * time.Minute)
+	if len(s.loginFails) > 1024 {
+		for key, list := range s.loginFails {
+			if len(list) == 0 || list[len(list)-1].Before(cutoff) {
+				delete(s.loginFails, key)
+			}
+		}
+	}
 	failures := s.loginFails[ip]
 	kept := failures[:0]
 	for _, at := range failures {
 		if at.After(cutoff) {
 			kept = append(kept, at)
 		}
+	}
+	if len(kept) == 0 {
+		delete(s.loginFails, ip)
+		return false
 	}
 	s.loginFails[ip] = kept
 	return len(kept) >= 5
@@ -524,7 +547,7 @@ func (s *Server) staticHandler() http.Handler {
 		if path == "" {
 			path = "index.html"
 		}
-		if _, err := fs.Stat(s.assets, path); err != nil {
+		if info, err := fs.Stat(s.assets, path); err != nil || info.IsDir() {
 			path = "index.html"
 			r.URL.Path = "/"
 		}

@@ -689,10 +689,8 @@ func (s *Store) GetHistory(ctx context.Context, poolID int64, rangeKey string, n
 		}
 		// Ensure the latest sample is visible even before its hour bucket is written.
 		rt, ok, rtErr := s.GetPoolRuntime(ctx, poolID)
-		if rtErr == nil && ok && rt.FetchedAt != nil && rt.BillingMonth == month && len(out.Points) > 0 {
-			if rt.FetchedAt.Unix() > lastAt {
-				out.Points = append(out.Points, domain.HistoryPoint{At: *rt.FetchedAt, UsedGB: rt.UsedGB})
-			}
+		if rtErr == nil && ok && rt.FetchedAt != nil && rt.BillingMonth == month && (len(out.Points) == 0 || rt.FetchedAt.Unix() > lastAt) {
+			out.Points = append(out.Points, domain.HistoryPoint{At: *rt.FetchedAt, UsedGB: rt.UsedGB})
 		}
 	}
 	out.Range = rangeKey

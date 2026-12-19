@@ -44,6 +44,11 @@ func open(dataDir string, recoverJobs bool) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, "master.key")); errors.Is(statErr, os.ErrNotExist) {
+		if _, dbErr := os.Stat(filepath.Join(dataDir, "data.sqlite")); dbErr == nil {
+			return nil, errors.New("master.key 缺失但 data.sqlite 已存在：请从备份恢复 master.key，不要重新生成密钥")
+		}
+	}
 	cipher, err := security.LoadOrCreateCipher(dataDir)
 	if err != nil {
 		return nil, err
@@ -80,8 +85,8 @@ func open(dataDir string, recoverJobs bool) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
-func (s *Store) DB() *sql.DB  { return s.db }
+func (s *Store) Close() error    { return s.db.Close() }
+func (s *Store) DB() *sql.DB     { return s.db }
 func (s *Store) DataDir() string { return s.dataDir }
 
 func (s *Store) Ready(ctx context.Context) error {
@@ -417,17 +422,17 @@ func (s *Store) Migrate(ctx context.Context) error {
 // ---------- settings ----------
 
 const (
-	keyAdminPassword   = "admin_password"
-	keyPanelMode       = "panel_mode"
-	keyTimezone        = "timezone"
-	keyPublicEnabled   = "public_enabled"
-	keyPublicHistory   = "public_show_history"
-	keyGuardInterval   = "guard_interval_sec"
-	keyBillingEnabled  = "billing_enabled"
-	keyNotifyEmail     = "notify_email_enc"
-	keyNotifyTelegram  = "notify_telegram_enc"
-	keyNotifyWebhook   = "notify_webhook_enc"
-	keySetupTokenHash  = "setup_token_hash"
+	keyAdminPassword  = "admin_password"
+	keyPanelMode      = "panel_mode"
+	keyTimezone       = "timezone"
+	keyPublicEnabled  = "public_enabled"
+	keyPublicHistory  = "public_show_history"
+	keyGuardInterval  = "guard_interval_sec"
+	keyBillingEnabled = "billing_enabled"
+	keyNotifyEmail    = "notify_email_enc"
+	keyNotifyTelegram = "notify_telegram_enc"
+	keyNotifyWebhook  = "notify_webhook_enc"
+	keySetupTokenHash = "setup_token_hash"
 )
 
 func (s *Store) settingRaw(ctx context.Context, key string) (string, error) {
@@ -509,61 +514,65 @@ func (s *Store) GetSettings(ctx context.Context) (domain.Settings, error) {
 
 func (s *Store) SaveSettings(ctx context.Context, in domain.Settings) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		set := func(key, value string) error {
-			_, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
-			return err
-		}
-		mode := in.PanelMode
-		if mode != domain.PanelMulti {
-			mode = domain.PanelSingle
-		}
-		if err := set(keyPanelMode, mode); err != nil {
-			return err
-		}
-		if in.Timezone == "" {
-			in.Timezone = "Asia/Shanghai"
-		}
-		if err := set(keyTimezone, in.Timezone); err != nil {
-			return err
-		}
-		if err := set(keyPublicEnabled, boolString(in.PublicEnabled)); err != nil {
-			return err
-		}
-		if err := set(keyPublicHistory, boolString(in.PublicShowHistory)); err != nil {
-			return err
-		}
-		interval := in.GuardIntervalSec
-		if interval < 60 || interval > 1800 {
-			interval = 300
-		}
-		if err := set(keyGuardInterval, fmt.Sprintf("%d", interval)); err != nil {
-			return err
-		}
-		if err := set(keyBillingEnabled, boolString(in.BillingEnabled)); err != nil {
-			return err
-		}
-		for _, item := range []struct {
-			key string
-			val any
-		}{
-			{keyNotifyEmail, in.Notifications.Email},
-			{keyNotifyTelegram, in.Notifications.Telegram},
-			{keyNotifyWebhook, in.Notifications.Webhook},
-		} {
-			raw, err := json.Marshal(item.val)
-			if err != nil {
-				return err
-			}
-			encrypted, err := s.cipher.Encrypt(string(raw))
-			if err != nil {
-				return err
-			}
-			if err = set(item.key, encrypted); err != nil {
-				return err
-			}
-		}
-		return nil
+		return s.saveSettingsTx(ctx, tx, in)
 	})
+}
+
+func (s *Store) saveSettingsTx(ctx context.Context, tx *sql.Tx, in domain.Settings) error {
+	set := func(key, value string) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+		return err
+	}
+	mode := in.PanelMode
+	if mode != domain.PanelMulti {
+		mode = domain.PanelSingle
+	}
+	if err := set(keyPanelMode, mode); err != nil {
+		return err
+	}
+	if in.Timezone == "" {
+		in.Timezone = "Asia/Shanghai"
+	}
+	if err := set(keyTimezone, in.Timezone); err != nil {
+		return err
+	}
+	if err := set(keyPublicEnabled, boolString(in.PublicEnabled)); err != nil {
+		return err
+	}
+	if err := set(keyPublicHistory, boolString(in.PublicShowHistory)); err != nil {
+		return err
+	}
+	interval := in.GuardIntervalSec
+	if interval < 60 || interval > 1800 {
+		interval = 300
+	}
+	if err := set(keyGuardInterval, fmt.Sprintf("%d", interval)); err != nil {
+		return err
+	}
+	if err := set(keyBillingEnabled, boolString(in.BillingEnabled)); err != nil {
+		return err
+	}
+	for _, item := range []struct {
+		key string
+		val any
+	}{
+		{keyNotifyEmail, in.Notifications.Email},
+		{keyNotifyTelegram, in.Notifications.Telegram},
+		{keyNotifyWebhook, in.Notifications.Webhook},
+	} {
+		raw, err := json.Marshal(item.val)
+		if err != nil {
+			return err
+		}
+		encrypted, err := s.cipher.Encrypt(string(raw))
+		if err != nil {
+			return err
+		}
+		if err = set(item.key, encrypted); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func boolString(v bool) string {
@@ -580,24 +589,29 @@ func (s *Store) IsInitialized(ctx context.Context) (bool, error) {
 }
 
 func (s *Store) Initialize(ctx context.Context, password string, cfg domain.Settings) error {
-	initialized, err := s.IsInitialized(ctx)
-	if err != nil {
-		return err
-	}
-	if initialized {
-		return ErrAlreadyInitialized
-	}
 	hash, err := security.HashPassword(password)
 	if err != nil {
 		return err
 	}
-	if err = s.SaveSettings(ctx, cfg); err != nil {
+	if err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM settings WHERE key=? AND value != ''`, keyAdminPassword).Scan(&count); err != nil {
+			return err
+		}
+		if count > 0 {
+			return ErrAlreadyInitialized
+		}
+		if err := s.saveSettingsTx(ctx, tx, cfg); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, keyAdminPassword, hash); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key=?`, keySetupTokenHash)
+		return err
+	}); err != nil {
 		return err
 	}
-	if err = s.setSettingRaw(ctx, keyAdminPassword, hash); err != nil {
-		return err
-	}
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM settings WHERE key=?`, keySetupTokenHash)
 	_ = os.Remove(filepath.Join(s.dataDir, "setup.token"))
 	return nil
 }

@@ -38,6 +38,13 @@ func TestDueScheduledActionSimpleSimpleAndOvernight(t *testing.T) {
 	if inSimpleRunningWindow(time.Date(2026, 12, 20, 12, 0, 0, 0, loc), "23:00", "07:00") {
 		t.Fatal("12:00 should be outside overnight window")
 	}
+
+	// Compensation window must still catch a 23:58 action when the tick happens after midnight.
+	late := domain.Instance{ScheduleEnabled: true, ScheduleMode: domain.ScheduleSimple, StartTime: "23:58", StopTime: "07:00"}
+	act, ok = dueScheduledAction(late, time.Date(2026, 12, 20, 0, 2, 0, 0, loc), loc)
+	if !ok || act.Action != domain.ActionStart || act.EventKey != "schedule:0:2026-12-19:start" {
+		t.Fatalf("expected cross-midnight compensation start, got %#v ok=%v", act, ok)
+	}
 }
 
 func TestDueScheduledActionStopTakesPrecedenceOverStart(t *testing.T) {
@@ -53,6 +60,9 @@ func TestDueScheduledActionStopTakesPrecedenceOverStart(t *testing.T) {
 	}
 	if err := ValidateSchedule(domain.Instance{ScheduleEnabled: true, ScheduleMode: domain.ScheduleSimple, StartTime: "25:00", StopTime: "07:00"}); err == nil {
 		t.Fatal("invalid clock time must be rejected")
+	}
+	if err := ValidateSchedule(domain.Instance{ScheduleEnabled: true, ScheduleMode: domain.ScheduleSimple, StartTime: "8:00", StopTime: "08:00"}); err == nil {
+		t.Fatal("equivalent clock times must be rejected regardless of zero padding")
 	}
 }
 

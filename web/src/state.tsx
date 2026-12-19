@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { APIError, apiGet } from './api'
+import { APIError, apiGet, clearApiCache } from './api'
 import type { BootstrapInfo, Overview, Settings } from './types'
 
 export type ToastTone = 'info' | 'success' | 'error'
@@ -122,6 +122,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const onAuthenticated = useCallback(async () => {
+    clearApiCache()
     setAuthenticated(true)
     await Promise.all([refreshOverview(true), loadSettings()])
     const info = await refreshBootstrap()
@@ -129,6 +130,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [navigate, loadSettings, refreshBootstrap, refreshOverview])
 
   const onLoggedOut = useCallback(() => {
+    clearApiCache()
     setAuthenticated(false)
     setOverview(null)
     setSettings(null)
@@ -164,8 +166,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const onUnauthorized = () => {
+      clearApiCache()
       setAuthenticated(false)
       setOverview(null)
+      setSettings(null)
       const current = pathRef.current
       if (current !== '/' && current !== '/login') navigate('/login', { replace: true })
     }

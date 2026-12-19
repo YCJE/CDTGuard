@@ -22,15 +22,15 @@ type actionPayload struct {
 }
 
 type BatchSettings struct {
-	StopMode          *string `json:"stop_mode,omitempty"`
-	GuardAutoStop     *bool   `json:"guard_auto_stop,omitempty"`
-	KeepAliveEnabled  *bool   `json:"keepalive_enabled,omitempty"`
-	ScheduleEnabled   *bool   `json:"schedule_enabled,omitempty"`
-	ScheduleMode      *string `json:"schedule_mode,omitempty"`
-	StartTime         *string `json:"start_time,omitempty"`
-	StopTime          *string `json:"stop_time,omitempty"`
-	StartCron         *string `json:"start_cron,omitempty"`
-	StopCron          *string `json:"stop_cron,omitempty"`
+	StopMode         *string `json:"stop_mode,omitempty"`
+	GuardAutoStop    *bool   `json:"guard_auto_stop,omitempty"`
+	KeepAliveEnabled *bool   `json:"keepalive_enabled,omitempty"`
+	ScheduleEnabled  *bool   `json:"schedule_enabled,omitempty"`
+	ScheduleMode     *string `json:"schedule_mode,omitempty"`
+	StartTime        *string `json:"start_time,omitempty"`
+	StopTime         *string `json:"stop_time,omitempty"`
+	StartCron        *string `json:"start_cron,omitempty"`
+	StopCron         *string `json:"stop_cron,omitempty"`
 }
 
 type BatchRequest struct {
@@ -245,6 +245,9 @@ func (e *Engine) executeInstanceAction(ctx context.Context, p actionPayload) (st
 	if p.Action != domain.ActionStop {
 		return "", false, fmt.Errorf("unsupported action %q", p.Action)
 	}
+	if p.Source == domain.SourceGuard && (!latched || pool.GuardMode != domain.GuardModeStop || !inst.GuardAutoStop) {
+		return "熔断锁存未生效或实例未启用自动关机，跳过自动关机", true, nil
+	}
 
 	switch rt.Status {
 	case domain.StatusStopped:
@@ -254,11 +257,17 @@ func (e *Engine) executeInstanceAction(ctx context.Context, p actionPayload) (st
 			}
 			return "实例已在停止状态，已暂停自动任务", true, nil
 		}
+		if p.Source == domain.SourceGuard && inst.GuardStoppedMonth != "" {
+			_ = e.store.SetGuardStoppedMonth(ctx, inst.ID, month)
+		}
 		return "实例已在停止状态，跳过", true, nil
 	case domain.StatusStopping:
 		if isManual {
 			_ = e.store.SetManualHold(ctx, inst.ID, true, &now)
 			return "实例正在停止，已暂停自动任务", true, nil
+		}
+		if p.Source == domain.SourceGuard && inst.GuardStoppedMonth != "" {
+			_ = e.store.SetGuardStoppedMonth(ctx, inst.ID, month)
 		}
 		return "实例正在停止，跳过", true, nil
 	}
@@ -300,7 +309,7 @@ func (e *Engine) handleActionFailure(ctx context.Context, p actionPayload, actio
 	case domain.SourceGuard:
 		e.emitEvent(ctx, &settings, domain.Event{Type: "guard_stop_failed", Severity: "critical", Title: "熔断停机失败",
 			Message: fmt.Sprintf("流量池 %s 的实例 %s 自动关机失败：%s。熔断锁存保持生效，稍后重试。", poolName, inst.Name, actionErr.Error()),
-			PoolID: inst.PoolID, InstanceID: inst.ID,
+			PoolID:  inst.PoolID, InstanceID: inst.ID,
 			Fields: map[string]string{"实例": inst.Name, "流量池": poolName, "错误": actionErr.Error()}}, true)
 	case domain.SourceKeepAlive:
 		rt, _, _ := e.store.GetInstanceRuntime(ctx, inst.ID)
@@ -314,7 +323,7 @@ func (e *Engine) handleActionFailure(ctx context.Context, p actionPayload, actio
 		}
 		e.emitEvent(ctx, &settings, domain.Event{Type: "keepalive_failed", Severity: severity, Title: "保活启动失败",
 			Message: fmt.Sprintf("实例 %s 保活启动失败（连续第 %d 次）：%s", inst.Name, failures, actionErr.Error()),
-			PoolID: inst.PoolID, InstanceID: inst.ID,
+			PoolID:  inst.PoolID, InstanceID: inst.ID,
 			Fields: map[string]string{"实例": inst.Name, "连续失败": fmt.Sprintf("%d 次", failures), "错误": actionErr.Error()}}, notifyOutbox)
 	case domain.SourceSchedule, domain.SourceAutoRecover:
 		title := "定时任务失败"
@@ -323,7 +332,7 @@ func (e *Engine) handleActionFailure(ctx context.Context, p actionPayload, actio
 		}
 		e.emitEvent(ctx, &settings, domain.Event{Type: "auto_action_failed", Severity: "warning", Title: title,
 			Message: fmt.Sprintf("实例 %s 自动%s失败：%s", inst.Name, actionCN(p.Action), actionErr.Error()),
-			PoolID: inst.PoolID, InstanceID: inst.ID,
+			PoolID:  inst.PoolID, InstanceID: inst.ID,
 			Fields: map[string]string{"实例": inst.Name, "动作": actionCN(p.Action), "错误": actionErr.Error()}}, true)
 	}
 }
@@ -358,12 +367,22 @@ func (e *Engine) EnqueueBatch(ctx context.Context, req BatchRequest) (domain.Job
 		}
 	}
 	req.InstanceIDs = ids
+	if len(req.InstanceIDs) == 0 {
+		return domain.Job{}, &ActionError{Code: "invalid_request", Message: "请至少选择一个有效实例"}
+	}
 	if req.Action == domain.ActionStop && !req.Confirm {
 		return domain.Job{}, &ActionError{Code: "confirm_required", Message: "批量关机需要二次确认"}
 	}
-	if req.Action == "update_settings" && req.Settings == nil {
-		return domain.Job{}, &ActionError{Code: "invalid_request", Message: "缺少批量设置内容"}
+	if req.Action == "update_settings" {
+		s := req.Settings
+		if s == nil || (s.StopMode == nil && s.GuardAutoStop == nil && s.KeepAliveEnabled == nil &&
+			s.ScheduleEnabled == nil && s.ScheduleMode == nil && s.StartTime == nil && s.StopTime == nil &&
+			s.StartCron == nil && s.StopCron == nil) {
+			return domain.Job{}, &ActionError{Code: "invalid_request", Message: "缺少批量设置内容"}
+		}
 	}
+	e.batchMu.Lock()
+	defer e.batchMu.Unlock()
 	if active, _ := e.store.HasActiveJob(ctx, domain.JobBatch, 0, 0, 0); active {
 		return domain.Job{}, &ActionError{Code: "batch_in_progress", Message: "已有一个批量任务正在执行，请等待完成"}
 	}
@@ -449,10 +468,6 @@ func (e *Engine) runBatchJob(ctx context.Context, job domain.Job) (string, error
 							results[i] = BatchItemResult{InstanceID: inst.ID, Name: inst.Name, Status: "skipped", Message: aerr.Message}
 							return
 						}
-					}
-					if req.Action == domain.ActionStop {
-						// A stop attempt failure should release the manual hold so keepalive can still work.
-						_ = e.store.SetManualHold(ctx, inst.ID, false, nil)
 					}
 					results[i] = BatchItemResult{InstanceID: inst.ID, Name: inst.Name, Status: "failed", Message: sanitizeBatchError(err)}
 				case skipped:

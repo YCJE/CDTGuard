@@ -219,6 +219,7 @@ export function OverviewPage() {
           onStop={stopInstance}
           onRefreshInst={refreshInstance}
           onEditInst={(inst) => setInstanceEdit(inst)}
+          onAddInstance={() => setAddInstancePool(pools[0])}
           onShowNetwork={(inst) => setNetworkInst(inst)}
           onOpenDetail={(inst) => navigate(`/instances/${inst.id}`)}
           onGoBilling={() => navigate('/billing')}
@@ -346,7 +347,7 @@ function useBillingSummary(accountID: number | undefined, reloadToken?: string) 
   return billing?.accounts.find((a) => a.account_id === accountID)
 }
 
-function SingleDashboard({ pool, instances, pending, onRefreshPool, onEditPool, onGuardReset, onGuardOp, onStart, onStop, onRefreshInst, onEditInst, onShowNetwork, onOpenDetail, onGoBilling }: {
+function SingleDashboard({ pool, instances, pending, onRefreshPool, onEditPool, onGuardReset, onGuardOp, onStart, onStop, onRefreshInst, onEditInst, onAddInstance, onShowNetwork, onOpenDetail, onGoBilling }: {
   pool: PoolView
   instances: InstanceView[]
   pending: PendingMap
@@ -358,6 +359,7 @@ function SingleDashboard({ pool, instances, pending, onRefreshPool, onEditPool, 
   onStop: (inst: InstanceView) => void
   onRefreshInst: (inst: InstanceView) => void
   onEditInst: (inst: InstanceView) => void
+  onAddInstance: () => void
   onShowNetwork: (inst: InstanceView) => void
   onOpenDetail: (inst: InstanceView) => void
   onGoBilling: () => void
@@ -390,7 +392,7 @@ function SingleDashboard({ pool, instances, pending, onRefreshPool, onEditPool, 
   }, [inst?.id, range, pool.fetched_at, loadHistory])
 
   if (!inst) {
-    return <EmptyState icon={<Server size={26} />} title="流量池下暂无实例" description="请先为流量池绑定至少一个实例。" />
+    return <EmptyState icon={<Server size={26} />} title="流量池下暂无实例" description="请先为流量池绑定至少一个实例。" action={<button type="button" className="btn btn--primary" onClick={onAddInstance}><Plus size={15} />添加实例</button>} />
   }
 
   return (
@@ -611,7 +613,8 @@ function MultiDashboard({ pools, instances, selectedIDs, setSelectedIDs, pending
       if (filter === 'alert' && !['warning', 'latched', 'overridden', 'stale', 'paused'].includes(pool.protection_status)) return false
       return true
     })
-    return { pool, instances: visible, total: poolInstances.length, hidden: Boolean(keyword || filter !== 'all') && visible.length === 0 && !poolMatches }
+    const keepEmptyGroup = Boolean(keyword) && poolMatches && filter === 'all'
+    return { pool, instances: visible, total: poolInstances.length, hidden: visible.length === 0 && !keepEmptyGroup }
   }).filter((g) => !g.hidden), [pools, instances, query, filter])
 
   const visibleIDs = groups.flatMap((g) => g.instances.map((i) => i.id))
@@ -650,7 +653,7 @@ function MultiDashboard({ pools, instances, selectedIDs, setSelectedIDs, pending
             <button type="button" key={key} className={filter === key ? 'is-active' : ''} onClick={() => setFilter(key)}>{label}</button>
           ))}
         </div>
-        <label className="check-inline"><input type="checkbox" checked={allVisibleSelected} onChange={toggleSelectAll} /><span>全选当前可见</span></label>
+        <label className="check-inline"><input type="checkbox" checked={allVisibleSelected} disabled={visibleIDs.length === 0} onChange={toggleSelectAll} /><span>全选当前可见</span></label>
       </div>
 
       {groups.length === 0 ? (
@@ -690,7 +693,7 @@ function MultiDashboard({ pools, instances, selectedIDs, setSelectedIDs, pending
             <table className="data-table">
               <thead>
                 <tr>
-                  <th className="col-check"><input type="checkbox" checked={poolInstances.length > 0 && poolInstances.every((i) => selectedIDs.has(i.id))} onChange={() => {
+                  <th className="col-check"><input type="checkbox" disabled={poolInstances.length === 0} checked={poolInstances.length > 0 && poolInstances.every((i) => selectedIDs.has(i.id))} onChange={() => {
                     const next = new Set(selectedIDs)
                     const allSelected = poolInstances.every((i) => next.has(i.id))
                     poolInstances.forEach((i) => { if (allSelected) next.delete(i.id); else next.add(i.id) })

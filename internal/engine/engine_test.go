@@ -127,13 +127,13 @@ func (f *fakeProvider) setStatus(id, status string) {
 }
 
 type testEnv struct {
-	st        *store.Store
-	eng       *Engine
-	fake      *fakeProvider
-	account   domain.CloudAccount
-	pool      domain.TrafficPool
-	instance  domain.Instance
-	now       time.Time
+	st       *store.Store
+	eng      *Engine
+	fake     *fakeProvider
+	account  domain.CloudAccount
+	pool     domain.TrafficPool
+	instance domain.Instance
+	now      time.Time
 }
 
 func setupEnv(t *testing.T, mode string) *testEnv {
@@ -679,6 +679,67 @@ func TestHistoryUsesHourlyRollupForMonth(t *testing.T) {
 	}
 	if hist.Points[0].UsedGB != 0 {
 		t.Fatalf("first point: %#v", hist.Points[0])
+	}
+}
+
+func TestGuardModeOffDoesNotEmitWarning(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	te.pool.GuardMode = domain.GuardModeOff
+	if err := te.st.UpdatePool(ctx, te.pool); err != nil {
+		t.Fatalf("update pool: %v", err)
+	}
+	te.fake.setTraffic(domain.ScopeChina, 17)
+	if _, err := te.eng.runMonitorPool(ctx, domain.Job{PoolID: te.pool.ID}, "auto"); err != nil {
+		t.Fatalf("monitor: %v", err)
+	}
+	events, _ := te.st.ListEvents(ctx, 100)
+	for _, ev := range events {
+		if ev.Type == "guard_warning" || ev.Type == "guard_triggered" || ev.Type == "guard_stop_line" {
+			t.Fatalf("guard mode off must not emit guard events, got %#v", ev)
+		}
+	}
+}
+
+func TestGuardStopSkippedWhenLatchOverriddenBeforeExecution(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	te.fake.setTraffic(domain.ScopeChina, 19.2)
+	if _, err := te.eng.runMonitorPool(ctx, domain.Job{PoolID: te.pool.ID}, "auto"); err != nil {
+		t.Fatalf("monitor: %v", err)
+	}
+	if err := te.st.SetLatchState(ctx, te.pool.ID, "2026-12", domain.LatchOverridden, "admin_override"); err != nil {
+		t.Fatalf("override latch: %v", err)
+	}
+	te.drain(t)
+	if calls := te.fake.calls(); len(calls) != 0 {
+		t.Fatalf("pending guard stop must not execute after override, got %#v", calls)
+	}
+	latch, _, _ := te.st.GetLatch(ctx, te.pool.ID, "2026-12")
+	if latch.State != domain.LatchOverridden {
+		t.Fatalf("latch should remain overridden, got %#v", latch)
+	}
+}
+
+func TestBatchStopFailurePreservesManualHold(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	if err := te.st.SetManualHold(ctx, te.instance.ID, true, &te.now); err != nil {
+		t.Fatalf("set hold: %v", err)
+	}
+	te.fake.controlErr = errors.New("aliyun stop failed")
+	job, err := te.eng.EnqueueBatch(ctx, BatchRequest{Action: domain.ActionStop, InstanceIDs: []int64{te.instance.ID}, Confirm: true})
+	if err != nil {
+		t.Fatalf("enqueue batch: %v", err)
+	}
+	te.drain(t)
+	inst, _ := te.st.GetInstance(ctx, te.instance.ID)
+	if !inst.ManualHold {
+		t.Fatal("failed batch stop must not clear an existing manual hold")
+	}
+	got, _ := te.st.GetJob(ctx, job.ID)
+	if got.Status != domain.JobCompleted {
+		t.Fatalf("batch job should complete with failed item, got %#v", got)
 	}
 }
 

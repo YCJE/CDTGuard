@@ -36,6 +36,54 @@ func newTestClient(rt http.RoundTripper) *Client {
 	return NewClient().WithHTTPClient(&http.Client{Transport: rt})
 }
 
+func TestGetInstancesChunksIDsAndRequestsMaxResults(t *testing.T) {
+	ids := make([]string, 0, 150)
+	for i := 0; i < 150; i++ {
+		ids = append(ids, "i-"+strings.Repeat("0", 3)+string(rune('a'+i%26))+string(rune('0'+i/26)))
+	}
+	var mu sync.Mutex
+	calls := 0
+	sizes := []int{}
+	maxResults := []string{}
+	client := newTestClient(rtFunc(func(r *http.Request) (*http.Response, error) {
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("parse form: %v", err)
+		}
+		if r.Form.Get("Action") != "DescribeInstances" {
+			t.Fatalf("unexpected action %q", r.Form.Get("Action"))
+		}
+		var chunk []string
+		if err := json.Unmarshal([]byte(r.Form.Get("InstanceIds")), &chunk); err != nil {
+			t.Fatalf("instance ids payload: %v", err)
+		}
+		mu.Lock()
+		calls++
+		sizes = append(sizes, len(chunk))
+		maxResults = append(maxResults, r.Form.Get("MaxResults"))
+		call := calls
+		mu.Unlock()
+		return jsonResponse(map[string]any{"Instances": map[string]any{"Instance": []any{
+			map[string]any{"InstanceId": "i-returned", "Status": "Running", "InternetChargeType": "PayByTraffic"},
+		}}, "Marker": call}), nil
+	}))
+	cred := Credentials{AccessKeyID: "AK", AccessKeySecret: "SK"}
+	infos, err := client.GetInstances(context.Background(), cred, "cn-hangzhou", ids)
+	if err != nil {
+		t.Fatalf("get instances: %v", err)
+	}
+	if len(infos) != 2 {
+		t.Fatalf("expected one instance per chunk, got %d", len(infos))
+	}
+	if calls != 2 || len(sizes) != 2 || sizes[0] != 100 || sizes[1] != 50 {
+		t.Fatalf("expected chunks of 100 and 50, calls=%d sizes=%v", calls, sizes)
+	}
+	for _, m := range maxResults {
+		if m != "100" {
+			t.Fatalf("MaxResults must be 100, got %q", m)
+		}
+	}
+}
+
 func TestTrafficAggregatesByScopeAndCaches(t *testing.T) {
 	var mu sync.Mutex
 	calls := 0

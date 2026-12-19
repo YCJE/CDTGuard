@@ -214,6 +214,17 @@ func validateNotificationConfig(cfg domain.NotificationConfig) error {
 		if strings.TrimSpace(email.Host) == "" || email.Port < 1 || email.Port > 65535 || strings.TrimSpace(email.Username) == "" || strings.TrimSpace(email.To) == "" {
 			return errors.New("SMTP 服务器、端口、用户名和收件人不能为空")
 		}
+		if strings.ContainsAny(email.Host+email.Username+email.To, "\r\n") {
+			return errors.New("SMTP 字段不能包含换行符")
+		}
+		if email.Security != "" && !strings.EqualFold(email.Security, "ssl") && !strings.EqualFold(email.Security, "tls") && !strings.EqualFold(email.Security, "starttls") {
+			return errors.New("SMTP 加密方式仅支持 ssl/tls/starttls")
+		}
+	}
+	if tg := cfg.Telegram; tg.Enabled {
+		if strings.TrimSpace(tg.Token) == "" || strings.TrimSpace(tg.ChatID) == "" {
+			return errors.New("Telegram Bot Token 和 Chat ID 不能为空")
+		}
 	}
 	if tg := cfg.Telegram; strings.TrimSpace(tg.BaseURL) != "" {
 		parsed, err := url.Parse(strings.TrimSpace(tg.BaseURL))
@@ -249,11 +260,11 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Timezone          string                  `json:"timezone"`
-		PublicEnabled     bool                    `json:"public_enabled"`
-		PublicShowHistory bool                    `json:"public_show_history"`
-		GuardIntervalSec  int                     `json:"guard_interval_sec"`
-		BillingEnabled    bool                    `json:"billing_enabled"`
+		Timezone          string                    `json:"timezone"`
+		PublicEnabled     bool                      `json:"public_enabled"`
+		PublicShowHistory bool                      `json:"public_show_history"`
+		GuardIntervalSec  int                       `json:"guard_interval_sec"`
+		BillingEnabled    bool                      `json:"billing_enabled"`
 		Notifications     domain.NotificationConfig `json:"notifications"`
 	}
 	if err = decodeJSON(r, &req); err != nil {
@@ -316,6 +327,8 @@ func (s *Server) switchMode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_mode", "模式必须为 single 或 multi")
 		return
 	}
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
 	settings, err := s.store.GetSettings(r.Context())
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "settings_failed", "读取设置失败")

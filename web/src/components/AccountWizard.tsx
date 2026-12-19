@@ -38,7 +38,7 @@ export function AccountWizard({ open, onClose, onCreated }: { open: boolean; onC
   const region = REGIONS.find((r) => r.id === form.regionId)
   const scope: Scope = region?.scope || 'china'
   const selectedList = useMemo(() => Object.values(selected), [selected])
-  const singleBlocked = singleMode && (overview?.summary.instances || 0) > 0
+  const singleBlocked = singleMode && (overview?.pools.length || 0) > 0
 
   const reset = () => {
     setStep(0)
@@ -201,7 +201,7 @@ export function AccountWizard({ open, onClose, onCreated }: { open: boolean; onC
       )}
     >
       {singleBlocked && (
-        <Callout tone="warn" title="单机模式已存在实例">
+        <Callout tone="warn" title="单机模式已存在配置">
           单机模式只能管理 1 个账号、1 个流量池和 1 个实例。请先在“设置”中切换到多机模式，或删除现有配置后再接入。
         </Callout>
       )}

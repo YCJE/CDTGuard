@@ -190,18 +190,27 @@ func runServe(args []string) int {
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20,
 	}
+	serveErrCh := make(chan error, 1)
 	go func() {
 		logger.Info("CDT Guard started", "listen", cfg.Listen, "version", version, "data_dir", cfg.DataDir, "trusted_proxies", cfg.TrustedProxies)
-		if serveErr := server.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		serveErr := server.ListenAndServe()
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			logger.Error("HTTP server stopped", "error", serveErr)
+			serveErrCh <- serveErr
 			stop()
+			return
 		}
+		serveErrCh <- nil
 	}()
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = server.Shutdown(shutdownCtx)
+	serveErr := <-serveErrCh
 	logger.Info("CDT Guard stopped")
+	if serveErr != nil {
+		return 1
+	}
 	return 0
 }
 

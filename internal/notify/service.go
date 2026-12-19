@@ -74,6 +74,7 @@ func sendEmail(ctx context.Context, cfg domain.EmailConfig, event domain.Notific
 		if err != nil {
 			return err
 		}
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 		client, err = smtp.NewClient(conn, cfg.Host)
 		if err != nil {
 			conn.Close()
@@ -84,6 +85,7 @@ func sendEmail(ctx context.Context, cfg domain.EmailConfig, event domain.Notific
 		if err != nil {
 			return err
 		}
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 		client, err = smtp.NewClient(conn, cfg.Host)
 		if err != nil {
 			conn.Close()
@@ -207,14 +209,21 @@ func (s *Service) sendTelegram(ctx context.Context, cfg domain.TelegramConfig, e
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("telegram request failed: %s", redactSecret(err.Error(), cfg.Token))
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("telegram HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("telegram HTTP %d: %s", resp.StatusCode, redactSecret(strings.TrimSpace(string(body)), cfg.Token))
 	}
 	return nil
+}
+
+func redactSecret(text, secret string) string {
+	if secret == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, secret, "***")
 }
 
 func (s *Service) sendWebhook(ctx context.Context, cfg domain.WebhookConfig, event domain.NotificationEvent) error {

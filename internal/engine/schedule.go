@@ -36,9 +36,14 @@ func clockDueWithin(now time.Time, hhmm string, window time.Duration) bool {
 	if err != nil {
 		return false
 	}
-	target := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
-	delta := now.Sub(target)
-	return delta >= 0 && delta <= window
+	today := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
+	for _, target := range []time.Time{today, today.AddDate(0, 0, -1)} {
+		delta := now.Sub(target)
+		if delta >= 0 && delta <= window {
+			return true
+		}
+	}
+	return false
 }
 
 func isOvernight(start, stop string) bool {
@@ -102,7 +107,7 @@ func runningWindowOpen(inst domain.Instance, now time.Time, loc *time.Location) 
 }
 
 type ScheduledAction struct {
-	Action  string
+	Action   string
 	EventKey string
 }
 
@@ -119,7 +124,7 @@ func dueScheduledAction(inst domain.Instance, now time.Time, loc *time.Location)
 	}
 	if mode == domain.ScheduleAdvanced {
 		type candidate struct {
-			expr string
+			expr   string
 			action string
 		}
 		// Stop takes precedence when both expressions fire in the same window.
@@ -210,13 +215,15 @@ func ValidateSchedule(inst domain.Instance) error {
 	}
 	switch mode {
 	case domain.ScheduleSimple:
-		if _, _, err := parseClockTime(inst.StartTime); err != nil {
+		startH, startM, err := parseClockTime(inst.StartTime)
+		if err != nil {
 			return fmt.Errorf("开始时间格式错误: %w", err)
 		}
-		if _, _, err := parseClockTime(inst.StopTime); err != nil {
+		stopH, stopM, err := parseClockTime(inst.StopTime)
+		if err != nil {
 			return fmt.Errorf("停止时间格式错误: %w", err)
 		}
-		if inst.StartTime == inst.StopTime {
+		if startH*60+startM == stopH*60+stopM {
 			return fmt.Errorf("开始时间和停止时间不能相同")
 		}
 		return nil

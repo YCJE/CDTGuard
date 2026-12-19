@@ -408,7 +408,7 @@ export function SettingsPage() {
             <>
               <div className="settings-savebar">
                 <span className="muted">单机模式限制 1 个账号、1 个流量池和 1 个实例；多机模式可接入多个账号并批量管理。</span>
-                <button type="button" className="btn btn--primary" onClick={() => setAccountWizardOpen(true)} disabled={settings.panel_mode === 'single' && (overview?.summary.instances || 0) > 0}><Plus size={16} />添加云账号</button>
+                <button type="button" className="btn btn--primary" onClick={() => setAccountWizardOpen(true)} disabled={settings.panel_mode === 'single' && (overview?.pools.length || 0) > 0}><Plus size={16} />添加云账号</button>
               </div>
               {accounts.length === 0 && <div className="panel"><Callout tone="info">尚未添加云账号。点击右上角“添加云账号”开始接入。</Callout></div>}
               {accounts.map((account) => (
@@ -451,7 +451,7 @@ export function SettingsPage() {
                         </div>
                         <div className="pool-row__actions">
                           <button type="button" className="btn btn--ghost btn--sm" onClick={() => void poolAction(pool, () => apiPost<Job>(`/api/v1/pools/${pool.id}/refresh`), '已提交刷新任务')} disabled={resourceBusy === `pool-${pool.id}`}>{resourceBusy === `pool-${pool.id}` ? <Spinner size={14} /> : <RefreshCw size={14} />}刷新</button>
-                          {settings.panel_mode === 'multi' && <button type="button" className="btn btn--ghost btn--sm" onClick={() => setAddInstancePool(pool)}><Plus size={14} />添加实例</button>}
+                          {(settings.panel_mode === 'multi' || poolInstances.length === 0) && <button type="button" className="btn btn--ghost btn--sm" onClick={() => setAddInstancePool(pool)}><Plus size={14} />添加实例</button>}
                           {pool.protection_status === 'latched' && <button type="button" className="btn btn--danger btn--sm" onClick={() => setGuardResetPool(pool)}><ShieldAlert size={14} />解除熔断</button>}
                           {pool.guard_paused ? (
                             <button type="button" className="btn btn--soft btn--sm" onClick={() => void poolAction(pool, () => apiPost(`/api/v1/pools/${pool.id}/guard/resume`), '已恢复流量保护')}>恢复保护</button>

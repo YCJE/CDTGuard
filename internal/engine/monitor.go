@@ -122,7 +122,7 @@ func (e *Engine) handlePoolFailure(ctx context.Context, settings domain.Settings
 		e.emitEvent(ctx, &settings, domain.Event{
 			Type: "data_stale", Severity: "warning", Title: "流量数据已过期",
 			Message: fmt.Sprintf("流量池 %s 无法获取最新流量数据：%s。保护策略在数据恢复前不会自动开机。", pool.Name, cause.Error()),
-			PoolID: pool.ID, Fields: map[string]string{"流量池": pool.Name, "错误": cause.Error()},
+			PoolID:  pool.ID, Fields: map[string]string{"流量池": pool.Name, "错误": cause.Error()},
 		}, true)
 		notified = true
 	}
@@ -200,7 +200,7 @@ func (e *Engine) handleMonthRollover(ctx context.Context, settings *domain.Setti
 	}
 	e.emitEvent(ctx, settings, domain.Event{Type: "month_rollover", Severity: "info", Title: "进入新账期",
 		Message: fmt.Sprintf("流量池 %s 已进入 %s 账期，上一账期熔断锁存已解除。", pool.Name, month),
-		PoolID: pool.ID, Fields: map[string]string{"流量池": pool.Name, "新账期": month, "自动恢复": map[bool]string{true: "开启", false: "关闭"}[pool.AutoRecover]}}, false)
+		PoolID:  pool.ID, Fields: map[string]string{"流量池": pool.Name, "新账期": month, "自动恢复": map[bool]string{true: "开启", false: "关闭"}[pool.AutoRecover]}}, false)
 	if !pool.AutoRecover {
 		return
 	}
@@ -229,7 +229,7 @@ func (e *Engine) handleMonthRollover(ctx context.Context, settings *domain.Setti
 }
 
 func (e *Engine) evaluateGuard(ctx context.Context, settings *domain.Settings, pool domain.TrafficPool, rt domain.PoolRuntime, instances []domain.Instance, statuses map[int64]string, now time.Time, intervalSec int) {
-	if pool.GuardPaused || rt.UsedGB < 0 {
+	if pool.GuardPaused || pool.GuardMode == domain.GuardModeOff || rt.UsedGB < 0 {
 		return
 	}
 	month := rt.BillingMonth
@@ -243,7 +243,7 @@ func (e *Engine) evaluateGuard(ctx context.Context, settings *domain.Settings, p
 		if claimed, err := e.store.ClaimActionEvent(ctx, key, pool.ID, 0, "warning", month, ""); err == nil && claimed {
 			e.emitEvent(ctx, settings, domain.Event{Type: "guard_warning", Severity: "warning", Title: "流量预警",
 				Message: fmt.Sprintf("流量池 %s 已用 %.2fGB，达到预警线 %.2fGB（%.2f%%）。", pool.Name, rt.UsedGB, pool.WarningGB, usagePercent(rt.UsedGB, pool.QuotaGB)),
-				PoolID: pool.ID, Fields: map[string]string{
+				PoolID:  pool.ID, Fields: map[string]string{
 					"流量池": pool.Name, "当前流量": fmt.Sprintf("%.2f GB", rt.UsedGB), "额度": fmt.Sprintf("%.2f GB", pool.QuotaGB),
 					"预警线": fmt.Sprintf("%.2f GB", pool.WarningGB), "使用率": fmt.Sprintf("%.2f%%", usagePercent(rt.UsedGB, pool.QuotaGB)),
 				}}, true)
@@ -289,7 +289,7 @@ func (e *Engine) evaluateGuard(ctx context.Context, settings *domain.Settings, p
 			e.emitEvent(ctx, settings, domain.Event{
 				Type: "guard_stop_line", Severity: "warning", Title: "流量达到停机线（仅通知）",
 				Message: fmt.Sprintf("流量池 %s 已用 %.2fGB，达到停机线 %.2fGB；当前保护模式为仅通知，未执行自动关机。", pool.Name, rt.UsedGB, pool.StopGB),
-				PoolID: pool.ID, Fields: map[string]string{
+				PoolID:  pool.ID, Fields: map[string]string{
 					"流量池": pool.Name, "当前流量": fmt.Sprintf("%.2f GB", rt.UsedGB), "停机线": fmt.Sprintf("%.2f GB", pool.StopGB),
 				},
 			}, true)
