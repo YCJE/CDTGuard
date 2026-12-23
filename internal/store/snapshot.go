@@ -163,12 +163,15 @@ func (s *Store) BuildOverview(ctx context.Context, now time.Time) (domain.Overvi
 			}
 		}
 		switch {
+		// An active latch is an explicit hard block that still rejects manual
+		// starts. Surface it even when protection is paused or switched off so
+		// the UI always offers the reset/rearm entry point.
+		case pv.ActiveLatch != nil && pv.ActiveLatch.State == domain.LatchActive:
+			pv.ProtectionStatus = domain.ProtectionLatched
 		case p.GuardMode == domain.GuardModeOff:
 			pv.ProtectionStatus = domain.ProtectionDisabled
 		case p.GuardPaused:
 			pv.ProtectionStatus = domain.ProtectionPaused
-		case pv.ActiveLatch != nil && pv.ActiveLatch.State == domain.LatchActive:
-			pv.ProtectionStatus = domain.ProtectionLatched
 		case pv.ActiveLatch != nil && pv.ActiveLatch.State == domain.LatchOverridden:
 			pv.ProtectionStatus = domain.ProtectionOverridden
 		case stale:

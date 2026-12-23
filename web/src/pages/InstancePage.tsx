@@ -55,6 +55,10 @@ export function InstancePage() {
     return () => { cancelled = true }
   }, [inst?.id, inst?.account_id, pool?.fetched_at])
 
+  if (!overview) {
+    return <div className="page-stack"><div className="panel"><div className="chart-empty" style={{ height: 220 }}><Spinner size={22} label="正在加载实例…" /></div></div></div>
+  }
+
   if (!inst || !pool) {
     return (
       <div className="panel">
@@ -90,7 +94,7 @@ export function InstancePage() {
       await apiPost(`/api/v1/pools/${pool.id}/guard/${op}`)
       toast(op === 'pause' ? '已暂停流量保护评估' : op === 'resume' ? '已恢复流量保护评估' : '已重新布防', 'success')
       await refreshOverview(true)
-      if (op === 'rearm') await run(`refresh-${pool.id}`, () => apiPost<Job>(`/api/v1/pools/${pool.id}/refresh`), '已重新评估流量池')
+      if (op === 'rearm' || op === 'resume') await run(`refresh-${pool.id}`, () => apiPost<Job>(`/api/v1/pools/${pool.id}/refresh`), '已重新评估流量池')
     } catch (err) {
       toast(errorMessage(err), 'error')
     } finally {

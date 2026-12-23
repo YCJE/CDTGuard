@@ -319,6 +319,7 @@ CREATE TABLE IF NOT EXISTS action_events (
 	detail TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_action_events_created ON action_events(created_at);
 
 CREATE TABLE IF NOT EXISTS jobs (
 	id TEXT PRIMARY KEY,
@@ -356,6 +357,7 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
 	last_error TEXT NOT NULL DEFAULT '',
 	UNIQUE(event_id, channel)
 );
+CREATE INDEX IF NOT EXISTS idx_outbox_claim ON notification_outbox(status, available_at);
 
 CREATE TABLE IF NOT EXISTS events (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -727,10 +729,20 @@ func (s *Store) AddEvent(ctx context.Context, ev domain.Event) (int64, error) {
 }
 
 func (s *Store) ListEvents(ctx context.Context, limit int) ([]domain.Event, error) {
+	return s.ListEventsFiltered(ctx, limit, 0, 0)
+}
+
+// ListEventsFiltered returns recent events. Non-zero poolID/instanceID restrict
+// results to events for that pool/instance plus global (zero-scoped) events;
+// this matches the per-pool and per-instance event previews without letting
+// unrelated pools crowd them out of a global limit.
+func (s *Store) ListEventsFiltered(ctx context.Context, limit int, poolID, instanceID int64) ([]domain.Event, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,type,severity,title,message,pool_id,instance_id,fields_json,created_at FROM events ORDER BY id DESC LIMIT ?`, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,type,severity,title,message,pool_id,instance_id,fields_json,created_at FROM events
+		WHERE (?=0 OR pool_id=0 OR pool_id=?) AND (?=0 OR instance_id=0 OR instance_id=?)
+		ORDER BY id DESC LIMIT ?`, poolID, poolID, instanceID, instanceID, limit)
 	if err != nil {
 		return nil, err
 	}

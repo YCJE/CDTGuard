@@ -6,7 +6,7 @@ import {
 import { apiDelete, apiPatch, apiPost, apiPut, errorMessage, waitJob } from '../api'
 import { AccountWizard } from '../components/AccountWizard'
 import { AddInstanceModal, CreatePoolModal, GuardResetModal, PoolSettingsModal } from '../components/SettingsModals'
-import { Callout, ConfirmDialog, CopyButton, Field, Modal, Spinner, StatusPill, Toggle } from '../components/ui'
+import { Callout, ConfirmDialog, CopyButton, EmptyState, Field, Modal, Spinner, StatusPill, Toggle } from '../components/ui'
 import { useApp } from '../state'
 import type { Job, NotificationConfig, PoolView, Settings } from '../types'
 import { formatGB, formatPercent, guardModeLabel, protectionLabel, protectionTone, shortScopeLabel, siteLabel, timeAgo } from '../utils'
@@ -28,7 +28,7 @@ const TIMEZONES = [
   ['Asia/Tokyo', '东京（Asia/Tokyo）'],
   ['UTC', '协调世界时（UTC）'],
   ['Europe/London', '伦敦（Europe/London）'],
-  ['Europe/Frankfurt', '法兰克福（Europe/Frankfurt）'],
+  ['Europe/Berlin', '德国（Europe/Berlin）'],
   ['America/Los_Angeles', '洛杉矶（America/Los_Angeles）'],
   ['America/New_York', '纽约（America/New_York）'],
 ]
@@ -163,6 +163,7 @@ export function SettingsPage() {
     setError('')
     if (!currentPassword || !newPassword) return setError('请填写当前密码和新密码')
     if (newPassword.length < 10) return setError('新密码至少需要 10 个字符')
+    if (newPassword.length > 256) return setError('新密码不能超过 256 个字符')
     if (newPassword !== confirmPassword) return setError('两次输入的新密码不一致')
     setSaving('password')
     try {
@@ -251,7 +252,20 @@ export function SettingsPage() {
     }
   }
 
-  if (!settings || !notifications) return null
+  if (!settings || !notifications) {
+    return (
+      <div className="page-stack">
+        <div className="panel">
+          <EmptyState
+            icon={<Settings2 size={26} />}
+            title="设置尚未加载"
+            description="正在读取系统设置；若长时间无响应，请检查服务状态后重试。"
+            action={<button type="button" className="btn btn--primary" onClick={() => void refreshSettings()}>重新加载</button>}
+          />
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="page-stack">
@@ -492,7 +506,7 @@ export function SettingsPage() {
                   <Field label="当前密码">
                     <div className="input-affix"><input className="input" type={showPassword ? 'text' : 'password'} value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} autoComplete="current-password" /><button type="button" className="input-affix__btn" onClick={() => setShowPassword((v) => !v)} aria-label="显示或隐藏密码">{showPassword ? <EyeOff size={16} /> : <Eye size={16} />}</button></div>
                   </Field>
-                  <Field label="新密码" hint="至少 10 个字符"><input className="input" type={showPassword ? 'text' : 'password'} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} autoComplete="new-password" /></Field>
+                  <Field label="新密码" hint="10～256 个字符"><input className="input" type={showPassword ? 'text' : 'password'} value={newPassword} maxLength={256} onChange={(e) => setNewPassword(e.target.value)} autoComplete="new-password" /></Field>
                   <Field label="确认新密码"><input className="input" type={showPassword ? 'text' : 'password'} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} autoComplete="new-password" /></Field>
                 </div>
                 <div className="settings-section__foot">

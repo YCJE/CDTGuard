@@ -99,6 +99,24 @@ func (s *Store) FindActiveJob(ctx context.Context, typ string, accountID, poolID
 	return job, err == nil, err
 }
 
+// ListActiveJobs returns every queued/running job of one type, oldest first.
+func (s *Store) ListActiveJobs(ctx context.Context, typ string) ([]domain.Job, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE type=? AND status IN ('queued','running') ORDER BY created_at, id`, typ)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.Job, 0)
+	for rows.Next() {
+		job, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, job)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ClaimJob(ctx context.Context) (*domain.Job, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

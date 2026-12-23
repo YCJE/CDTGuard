@@ -36,7 +36,7 @@ function gaugeToneForPool(pool: PoolView): 'accent' | 'warn' | 'danger' | 'ok' |
 }
 
 export function OverviewPage() {
-  const { overview, refreshOverview, toast, navigate } = useApp()
+  const { overview, overviewLoading, refreshOverview, toast, navigate } = useApp()
   const [accountWizardOpen, setAccountWizardOpen] = useState(false)
   const [poolEdit, setPoolEdit] = useState<PoolView | null>(null)
   const [instanceEdit, setInstanceEdit] = useState<InstanceView | null>(null)
@@ -151,7 +151,7 @@ export function OverviewPage() {
       await apiPost(`/api/v1/pools/${pool.id}/guard/${op}`)
       toast(op === 'pause' ? '已暂停流量保护评估' : op === 'resume' ? '已恢复流量保护评估' : '已重新布防，正在重新评估', 'success')
       await refreshOverview(true)
-      if (op === 'rearm') void runJob(`pool-refresh-${pool.id}`, () => apiPost<Job>(`/api/v1/pools/${pool.id}/refresh`), () => '已重新评估流量池')
+      if (op === 'rearm' || op === 'resume') void runJob(`pool-refresh-${pool.id}`, () => apiPost<Job>(`/api/v1/pools/${pool.id}/refresh`), () => '已重新评估流量池')
     } catch (err) {
       toast(errorMessage(err), 'error')
     } finally {
@@ -167,7 +167,8 @@ export function OverviewPage() {
       const body: Record<string, unknown> = { action, instance_ids: ids }
       if (action === 'stop') body.confirm = true
       const job = await apiPost<Job>('/api/v1/batches', body)
-      const done = await waitJob(job.id)
+      // Large batches (up to 200 instances) can legitimately take several minutes.
+      const done = await waitJob(job.id, undefined, 600000)
       if (done.status === 'failed') throw new Error(done.error || '批量任务执行失败')
       let parsed: BatchResult | null = null
       try { parsed = JSON.parse(done.result || '{}') as BatchResult } catch { parsed = null }
@@ -191,7 +192,24 @@ export function OverviewPage() {
     }
   }
 
-  if (!overview) return null
+  if (!overview) {
+    return (
+      <div className="page-stack">
+        <div className="panel">
+          {overviewLoading
+            ? <div className="chart-empty" style={{ height: 220 }}><Spinner size={22} label="正在加载概览…" /></div>
+            : (
+              <EmptyState
+                icon={<RefreshCw size={26} />}
+                title="概览尚未加载"
+                description="无法读取当前状态，请确认服务运行正常后重试。"
+                action={<button type="button" className="btn btn--primary" onClick={() => void refreshOverview(true)}>重新加载</button>}
+              />
+            )}
+        </div>
+      </div>
+    )
+  }
 
   if (pools.length === 0) {
     return (
@@ -817,28 +835,18 @@ export function EventsPreview({ poolID, instanceID, title = '最近事件', limi
   const [events, setEvents] = useState<EventItem[] | null>(null)
   useEffect(() => {
     let cancelled = false
-    apiGet<{ events: EventItem[] }>('/api/v1/events?limit=100')
-      .then((res) => {
-        if (cancelled) return
-        const filtered = res.events.filter((ev) => {
-          if (instanceID && ev.instance_id && ev.instance_id !== instanceID) return false
-          if (poolID && ev.pool_id && ev.pool_id !== poolID) return false
-          return true
-        })
-        setEvents(filtered.slice(0, limit))
-      })
-      .catch(() => { if (!cancelled) setEvents([]) })
+    const params = new URLSearchParams({ limit: String(limit) })
+    if (poolID) params.set('pool_id', String(poolID))
+    if (instanceID) params.set('instance_id', String(instanceID))
+    const url = `/api/v1/events?${params.toString()}`
+    const load = (initial: boolean) => {
+      apiGet<{ events: EventItem[] }>(url)
+        .then((res) => { if (!cancelled) setEvents(res.events || []) })
+        .catch(() => { if (!cancelled && initial) setEvents([]) })
+    }
+    load(true)
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        apiGet<{ events: EventItem[] }>('/api/v1/events?limit=100').then((res) => {
-          const filtered = res.events.filter((ev) => {
-            if (instanceID && ev.instance_id && ev.instance_id !== instanceID) return false
-            if (poolID && ev.pool_id && ev.pool_id !== poolID) return false
-            return true
-          })
-          setEvents(filtered.slice(0, limit))
-        }).catch(() => undefined)
-      }
+      if (document.visibilityState === 'visible') load(false)
     }, 30000)
     return () => { cancelled = true; window.clearInterval(timer) }
   }, [poolID, instanceID, limit])

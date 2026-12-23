@@ -12,7 +12,7 @@ interface AppContextValue {
   toggleTheme: () => void
   bootstrap: BootstrapInfo | null
   bootstrapLoading: boolean
-  refreshBootstrap: () => Promise<BootstrapInfo | null>
+  refreshBootstrap: (keepLoading?: boolean) => Promise<BootstrapInfo | null>
   authenticated: boolean
   onAuthenticated: () => Promise<void>
   onLoggedOut: () => void
@@ -83,7 +83,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [])
   const dismissToast = useCallback((id: number) => setToasts((items) => items.filter((item) => item.id !== id)), [])
 
-  const refreshBootstrap = useCallback(async () => {
+  const refreshBootstrap = useCallback(async (keepLoading = false) => {
     try {
       const info = await apiGet<BootstrapInfo>('/api/v1/bootstrap', { fresh: true })
       setBootstrap(info)
@@ -91,7 +91,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } catch {
       return null
     } finally {
-      setBootstrapLoading(false)
+      // The initial effect keeps the boot screen up until the session probe
+      // finishes, avoiding a flash of the login page for signed-in admins.
+      if (!keepLoading) setBootstrapLoading(false)
     }
   }, [])
 
@@ -140,7 +142,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let cancelled = false
     void (async () => {
-      const info = await refreshBootstrap()
+      const info = await refreshBootstrap(true)
       if (cancelled) return
       if (info?.initialized) {
         try {
@@ -155,9 +157,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         } catch {
           if (!cancelled) setAuthenticated(false)
         }
-      } else {
-        setBootstrapLoading(false)
       }
+      if (!cancelled) setBootstrapLoading(false)
     })()
     return () => {
       cancelled = true

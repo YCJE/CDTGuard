@@ -30,16 +30,22 @@ export function BillingPage() {
     setRefreshing(true)
     try {
       const res = await apiPost<{ jobs: Job[] }>('/api/v1/billing/refresh', {})
+      const failures: string[] = []
       if (!res.jobs || res.jobs.length === 0) {
         toast('10 分钟内已刷新过，或账单刷新任务仍在进行中', 'info')
       } else {
         for (const job of res.jobs) {
-          const done = await waitJob(job.id)
-          if (done.status === 'failed') throw new Error(done.error || '账单刷新失败')
+          // A billing job performs three sequential Aliyun BSS calls, each with
+          // retries, so the default 150s wait can expire while the job is healthy.
+          const done = await waitJob(job.id, undefined, 600000)
+          if (done.status === 'failed') failures.push(done.error || '账单刷新失败')
         }
-        toast('账单刷新任务已完成', 'success')
       }
+      // Reload even after failures so the per-card error details saved by the
+      // backend are shown instead of leaving stale cached figures on screen.
       await load()
+      if (failures.length > 0) throw new Error(failures.join('；'))
+      if (res.jobs && res.jobs.length > 0) toast('账单刷新任务已完成', 'success')
     } catch (err) {
       toast(errorMessage(err), 'error')
     } finally {
@@ -57,7 +63,7 @@ export function BillingPage() {
         <div>
           <span className="eyebrow">BILLING & COST</span>
           <h2>费用与账单</h2>
-          <p>读取阿里云 BSS 实际账单（账户余额、实例当月账单、CDT 产品账单汇总），缓存 6 小时；当月金额仅供参考，最终以阿里云费用中心为准。</p>
+          <p>读取阿里云 BSS 实际账单（账户余额、受管实例当月账单、CDT 产品账单汇总），缓存 6 小时；实例账单仅汇总面板中纳管的实例，当月金额仅供参考，最终以阿里云费用中心为准。</p>
         </div>
         <div className="page-intro__actions">
           <button type="button" className="btn btn--primary" onClick={() => void refresh()} disabled={refreshing}>{refreshing ? <Spinner size={15} /> : <RefreshCw size={15} />}{refreshing ? '正在刷新账单…' : '刷新账单'}</button>
@@ -102,7 +108,7 @@ export function BillingPage() {
                     <small>{account.cdt_bill_error ? <><AlertTriangle size={13} />{account.cdt_bill_error}</> : `同步于 ${formatFullDateTime(account.cdt_bill_fetched_at)}`}</small>
                   </div>
                   <div className="billing-kpi">
-                    <span><Server size={16} />ECS 实例当月账单</span>
+                    <span><Server size={16} />受管实例当月账单</span>
                     <strong>{formatMoney(account.total_instance_cost, account.currency)}</strong>
                     <small>{account.instance_bill_error ? <><AlertTriangle size={13} />{account.instance_bill_error}</> : `同步于 ${formatFullDateTime(account.instance_bill_fetched_at)}`}</small>
                   </div>

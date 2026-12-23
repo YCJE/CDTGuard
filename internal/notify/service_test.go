@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -66,6 +67,50 @@ func TestWebhookSendsJSONAndSignature(t *testing.T) {
 	want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	if gotSignature != want {
 		t.Fatalf("signature mismatch: got %s want %s", gotSignature, want)
+	}
+}
+
+func TestSOCKS5ProxyHandshakeHonorsContextTimeout(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr == nil {
+			accepted <- conn
+		}
+	}()
+	svc := New()
+	cfg := domain.NotificationConfig{Telegram: domain.TelegramConfig{
+		Token: "1:secret-token", ChatID: "42", BaseURL: "https://api.telegram.org",
+		ProxyURL: "socks5://" + listener.Addr().String(),
+	}}
+	// The fake SOCKS server accepts TCP but never completes the handshake.
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- svc.Send(ctx, domain.ChannelTelegram, domain.NotificationEvent{Title: "proxy test"}, cfg)
+	}()
+	select {
+	case sendErr := <-errCh:
+		if sendErr == nil {
+			t.Fatal("expected SOCKS proxy timeout error")
+		}
+		if elapsed := time.Since(started); elapsed > 2*time.Second {
+			t.Fatalf("SOCKS dial ignored context deadline, took %s", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SOCKS dial hung despite canceled request context")
+	}
+	select {
+	case conn := <-accepted:
+		conn.Close()
+	default:
 	}
 }
 

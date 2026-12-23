@@ -3,16 +3,26 @@ package httpapi
 import (
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"cdtguard/internal/domain"
 	"cdtguard/internal/engine"
 	"cdtguard/internal/security"
 	"cdtguard/internal/store"
 )
+
+func passwordPolicyError(password, subject string) string {
+	length := utf8.RuneCountInString(password)
+	if length < security.MinPasswordLength || length > security.MaxPasswordLength {
+		return fmt.Sprintf("%s长度需为 %d～%d 个字符", subject, security.MinPasswordLength, security.MaxPasswordLength)
+	}
+	return ""
+}
 
 func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -65,8 +75,8 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_mode", "模式必须为 single 或 multi")
 		return
 	}
-	if len([]rune(req.Password)) < 10 {
-		writeError(w, r, http.StatusBadRequest, "invalid_password", "管理员密码至少需要 10 个字符")
+	if msg := passwordPolicyError(req.Password, "管理员密码"); msg != "" {
+		writeError(w, r, http.StatusBadRequest, "invalid_password", msg)
 		return
 	}
 	storedHash, err := s.store.SetupTokenHash(r.Context())
@@ -174,8 +184,8 @@ func (s *Server) updatePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusUnauthorized, "invalid_credentials", "当前密码错误")
 		return
 	}
-	if len([]rune(req.NewPassword)) < 10 {
-		writeError(w, r, http.StatusBadRequest, "invalid_password", "新密码至少需要 10 个字符")
+	if msg := passwordPolicyError(req.NewPassword, "新密码"); msg != "" {
+		writeError(w, r, http.StatusBadRequest, "invalid_password", msg)
 		return
 	}
 	hash, _ := r.Context().Value(sessionHashKey).(string)
@@ -210,15 +220,17 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 
 func validateNotificationConfig(cfg domain.NotificationConfig) error {
 	email := cfg.Email
+	// Header-injection guard applies whenever the fields are present, even when
+	// the channel is currently disabled.
+	if strings.ContainsAny(email.Host+email.Username+email.To, "\r\n") {
+		return errors.New("SMTP 字段不能包含换行符")
+	}
 	if email.Enabled {
 		if strings.TrimSpace(email.Host) == "" || email.Port < 1 || email.Port > 65535 || strings.TrimSpace(email.Username) == "" || strings.TrimSpace(email.To) == "" {
 			return errors.New("SMTP 服务器、端口、用户名和收件人不能为空")
 		}
-		if strings.ContainsAny(email.Host+email.Username+email.To, "\r\n") {
-			return errors.New("SMTP 字段不能包含换行符")
-		}
-		if email.Security != "" && !strings.EqualFold(email.Security, "ssl") && !strings.EqualFold(email.Security, "tls") && !strings.EqualFold(email.Security, "starttls") {
-			return errors.New("SMTP 加密方式仅支持 ssl/tls/starttls")
+		if email.Security != "" && !strings.EqualFold(email.Security, "ssl") && !strings.EqualFold(email.Security, "tls") && !strings.EqualFold(email.Security, "starttls") && !strings.EqualFold(email.Security, "none") {
+			return errors.New("SMTP 加密方式仅支持 ssl/tls/starttls/none")
 		}
 	}
 	if tg := cfg.Telegram; tg.Enabled {
@@ -254,6 +266,10 @@ func validateNotificationConfig(cfg domain.NotificationConfig) error {
 
 func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	// Serialize the read-modify-write with switchMode and other resource
+	// mutations so panel_mode / pool flags cannot be lost to a stale copy.
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
 	current, err := s.store.GetSettings(r.Context())
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "settings_failed", "读取设置失败")

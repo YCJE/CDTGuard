@@ -1,20 +1,38 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"cdtguard/internal/aliyun"
 	"cdtguard/internal/domain"
 	"cdtguard/internal/engine"
 	"cdtguard/internal/store"
 )
+
+const maxLabelLength = 100
+
+func tooLong(value string, max int) bool {
+	return utf8.RuneCountInString(value) > max
+}
+
+func truncateLabel(value string, max int) string {
+	runes := []rune(value)
+	if len(runes) <= max {
+		return value
+	}
+	return string(runes[:max])
+}
 
 func normalizeSite(site string) string {
 	if strings.EqualFold(strings.TrimSpace(site), domain.SiteInternational) {
@@ -202,7 +220,12 @@ func (s *Server) discovery(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", "请求格式错误")
 		return
 	}
-	instances, err := s.engine.DiscoverInstances(r.Context(), normalizeSite(req.SiteType), strings.TrimSpace(req.AccessKeyID), strings.TrimSpace(req.AccessKeySecret), strings.TrimSpace(req.RegionID))
+	region := strings.TrimSpace(req.RegionID)
+	if !aliyun.ValidRegion(region) {
+		writeError(w, r, http.StatusBadRequest, "invalid_region", "地域 ID 格式无效")
+		return
+	}
+	instances, err := s.engine.DiscoverInstances(r.Context(), normalizeSite(req.SiteType), strings.TrimSpace(req.AccessKeyID), strings.TrimSpace(req.AccessKeySecret), region)
 	if err != nil {
 		if !mapActionError(w, r, err) {
 			writeError(w, r, http.StatusBadGateway, "aliyun_error", err.Error())
@@ -210,8 +233,8 @@ func (s *Server) discovery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{
-		"region_id": req.RegionID,
-		"scope":     aliyun.TrafficClass(req.RegionID),
+		"region_id": region,
+		"scope":     aliyun.TrafficClass(region),
 		"instances": instances,
 	})
 }
@@ -257,9 +280,16 @@ func validStopMode(mode string) string {
 	return domain.StopModeCharging
 }
 
+const (
+	minPoolThresholdGB = 0.001
+	maxPoolThresholdGB = 1e9
+)
+
 func validatePoolThresholds(quota, warning, stop float64) error {
-	if quota <= 0 || warning <= 0 || stop <= 0 {
-		return errors.New("额度、预警线和停机线必须大于 0")
+	for _, value := range []float64{quota, warning, stop} {
+		if math.IsNaN(value) || math.IsInf(value, 0) || value < minPoolThresholdGB || value > maxPoolThresholdGB {
+			return errors.New("额度、预警线和停机线必须在 0.001～1000000000 GB 之间")
+		}
 	}
 	if warning >= stop {
 		return errors.New("预警线必须小于停机线")
@@ -284,6 +314,14 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 	req.RegionID = strings.TrimSpace(req.RegionID)
 	if req.Name == "" || req.AccessKeyID == "" || req.AccessKeySecret == "" || req.RegionID == "" {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", "账号名称、AccessKey、地域不能为空")
+		return
+	}
+	if tooLong(req.Name, maxLabelLength) || tooLong(req.AccessKeyID, 128) || tooLong(req.AccessKeySecret, 256) {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "账号名称或 AccessKey 超出长度限制")
+		return
+	}
+	if !aliyun.ValidRegion(req.RegionID) {
+		writeError(w, r, http.StatusBadRequest, "invalid_region", "地域 ID 格式无效")
 		return
 	}
 	if len(req.Instances) == 0 {
@@ -317,6 +355,14 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	scope := aliyun.TrafficClass(req.RegionID)
+	poolName := strings.TrimSpace(req.Pool.Name)
+	if poolName == "" {
+		poolName = truncateLabel(req.Name+" · "+scopeLabel(scope), maxLabelLength)
+	}
+	if tooLong(poolName, maxLabelLength) {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "流量池名称不能超过 100 个字符")
+		return
+	}
 	quota := req.Pool.QuotaGB
 	if quota <= 0 {
 		quota = defaultQuota(scope)
@@ -345,7 +391,11 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 	seen := map[string]bool{}
 	for _, input := range req.Instances {
 		id := strings.TrimSpace(input.InstanceID)
-		if id == "" || seen[id] {
+		if id == "" || len(id) > 128 || strings.ContainsAny(id, " \t\r\n") {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", "实例 ID 为空、格式无效或重复")
+			return
+		}
+		if seen[id] {
 			writeError(w, r, http.StatusBadRequest, "invalid_request", "实例 ID 为空或重复")
 			return
 		}
@@ -374,10 +424,6 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cleanup := func() { _ = s.store.SoftDeleteAccount(context.Background(), acc.ID) }
-	poolName := strings.TrimSpace(req.Pool.Name)
-	if poolName == "" {
-		poolName = req.Name + " · " + scopeLabel(scope)
-	}
 	pool, err := s.store.CreatePool(r.Context(), domain.TrafficPool{
 		AccountID: acc.ID, Scope: scope, Name: poolName, QuotaGB: quota, WarningGB: warning, StopGB: stop,
 		GuardMode: guardMode, AutoRecover: req.Pool.AutoRecover,
@@ -403,9 +449,17 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimSpace(input.Name)
 		if name == "" {
 			name = info.Name
+			if name == "" {
+				name = cloudID
+			}
+			if tooLong(name, maxLabelLength) {
+				name = truncateLabel(name, maxLabelLength)
+			}
 		}
-		if name == "" {
-			name = cloudID
+		if tooLong(name, maxLabelLength) || tooLong(strings.TrimSpace(input.PublicAlias), maxLabelLength) {
+			cleanup()
+			writeError(w, r, http.StatusBadRequest, "invalid_request", fmt.Sprintf("实例 %s 的名称或公开别名过长", cloudID))
+			return
 		}
 		autoStop := true
 		if input.GuardAutoStop != nil {
@@ -467,6 +521,8 @@ func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_id", "账号 ID 无效")
 		return
 	}
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
 	acc, err := s.store.GetAccount(r.Context(), id)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "not_found", "账号不存在")
@@ -484,7 +540,15 @@ func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", "账号名称不能为空")
 		return
 	}
+	if tooLong(req.Name, maxLabelLength) {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "账号名称不能超过 100 个字符")
+		return
+	}
 	if err = s.store.UpdateAccount(r.Context(), id, req.Name, acc.SiteType, acc.AccessKeyID, nil); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, r, http.StatusNotFound, "not_found", "账号不存在")
+			return
+		}
 		writeError(w, r, http.StatusInternalServerError, "update_failed", "更新账号失败")
 		return
 	}
@@ -536,14 +600,19 @@ func (s *Server) discoverAccountInstances(w http.ResponseWriter, r *http.Request
 		writeError(w, r, http.StatusBadRequest, "invalid_request", "请求格式错误")
 		return
 	}
-	instances, err := s.engine.DiscoverInstances(r.Context(), acc.SiteType, acc.AccessKeyID, acc.AccessKeySecret, strings.TrimSpace(req.RegionID))
+	region := strings.TrimSpace(req.RegionID)
+	if !aliyun.ValidRegion(region) {
+		writeError(w, r, http.StatusBadRequest, "invalid_region", "地域 ID 格式无效")
+		return
+	}
+	instances, err := s.engine.DiscoverInstances(r.Context(), acc.SiteType, acc.AccessKeyID, acc.AccessKeySecret, region)
 	if err != nil {
 		if !mapActionError(w, r, err) {
 			writeError(w, r, http.StatusBadGateway, "aliyun_error", err.Error())
 		}
 		return
 	}
-	writeJSON(w, r, http.StatusOK, map[string]any{"region_id": req.RegionID, "scope": aliyun.TrafficClass(req.RegionID), "instances": instances})
+	writeJSON(w, r, http.StatusOK, map[string]any{"region_id": region, "scope": aliyun.TrafficClass(region), "instances": instances})
 }
 
 // ---------- pools ----------
@@ -616,7 +685,11 @@ func (s *Server) createPool(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		name = acc.Name + " · " + scopeLabel(req.Scope)
+		name = truncateLabel(acc.Name+" · "+scopeLabel(req.Scope), maxLabelLength)
+	}
+	if tooLong(name, maxLabelLength) {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "流量池名称不能超过 100 个字符")
+		return
 	}
 	pool, err := s.store.CreatePool(r.Context(), domain.TrafficPool{
 		AccountID: acc.ID, Scope: req.Scope, Name: name, QuotaGB: quota, WarningGB: warning, StopGB: stop,
@@ -677,6 +750,8 @@ func (s *Server) updatePool(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_id", "流量池 ID 无效")
 		return
 	}
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
 	pool, err := s.store.GetPool(r.Context(), id)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "not_found", "流量池不存在")
@@ -698,6 +773,10 @@ func (s *Server) updatePool(w http.ResponseWriter, r *http.Request) {
 		pool.Name = strings.TrimSpace(*req.Name)
 		if pool.Name == "" {
 			writeError(w, r, http.StatusBadRequest, "invalid_request", "流量池名称不能为空")
+			return
+		}
+		if tooLong(pool.Name, maxLabelLength) {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", "流量池名称不能超过 100 个字符")
 			return
 		}
 	}
@@ -730,6 +809,9 @@ func (s *Server) updatePool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.engine.ResolveLatchAfterConfig(r.Context(), pool.ID)
+	// Re-evaluate immediately with the new thresholds/mode instead of waiting
+	// for the next polling interval.
+	_, _ = s.engine.EnqueuePoolRecheck(r.Context(), pool.ID)
 	s.audit(r, "admin", "pool_updated", "pool", pool.ID, fmt.Sprintf("更新流量池 %s：额度 %.2fGB，预警 %.2fGB，停机 %.2fGB，保护 %s", pool.Name, pool.QuotaGB, pool.WarningGB, pool.StopGB, pool.GuardMode))
 	writeJSON(w, r, http.StatusOK, map[string]any{"success": true})
 }
@@ -759,6 +841,8 @@ func (s *Server) guardAction(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_id", "流量池 ID 无效")
 		return
 	}
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
 	op := r.PathValue("op")
 	pool, err := s.store.GetPool(r.Context(), id)
 	if err != nil {
@@ -783,6 +867,9 @@ func (s *Server) guardAction(w http.ResponseWriter, r *http.Request) {
 		}
 		s.addSystemEvent(r.Context(), "guard_resumed", "info", "已恢复流量保护", fmt.Sprintf("管理员恢复了流量池 %s 的流量保护评估。", pool.Name), pool.ID)
 		s.audit(r, "admin", "guard_resumed", "pool", pool.ID, "恢复流量保护: "+pool.Name)
+		// Evaluate immediately instead of waiting for the next polling interval;
+		// the pool may have crossed the stop line while evaluation was paused.
+		_, _ = s.engine.EnqueuePoolRecheck(r.Context(), pool.ID)
 		writeJSON(w, r, http.StatusOK, map[string]any{"success": true, "guard_paused": false})
 	case "reset":
 		var req struct {
@@ -841,9 +928,9 @@ func (s *Server) guardAction(w http.ResponseWriter, r *http.Request) {
 		}
 		s.addSystemEvent(r.Context(), "guard_rearmed", "warning", "已重新布防流量保护", fmt.Sprintf("管理员对流量池 %s 重新布防，若仍高于停机线将在下次评估时再次熔断。", pool.Name), pool.ID)
 		s.audit(r, "admin", "guard_rearm", "pool", pool.ID, "重新布防流量保护: "+pool.Name)
-		if _, jobErr := s.engine.EnqueuePoolRefresh(r.Context(), pool.ID); jobErr == nil {
-			// refresh immediately so a re-latch happens without waiting for the next interval
-		}
+		// Always queue a fresh evaluation so a re-latch happens promptly even if
+		// a monitor job was already in flight when the override was cleared.
+		_, _ = s.engine.EnqueuePoolRecheck(r.Context(), pool.ID)
 		writeJSON(w, r, http.StatusOK, map[string]any{"success": true})
 	default:
 		writeError(w, r, http.StatusNotFound, "not_found", "未知的保护操作")
@@ -907,6 +994,14 @@ func (s *Server) addInstance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", "地域和实例 ID 不能为空")
 		return
 	}
+	if !aliyun.ValidRegion(req.RegionID) {
+		writeError(w, r, http.StatusBadRequest, "invalid_region", "地域 ID 格式无效")
+		return
+	}
+	if len(req.InstanceID) > 128 || strings.ContainsAny(req.InstanceID, " \t\r\n") {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "实例 ID 格式无效")
+		return
+	}
 	if aliyun.TrafficClass(req.RegionID) != pool.Scope {
 		writeError(w, r, http.StatusBadRequest, "scope_mismatch", "该实例地域属于另一个 CDT 流量池，请添加到对应的流量池")
 		return
@@ -931,6 +1026,13 @@ func (s *Server) addInstance(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		name = info.Name
+		if tooLong(name, maxLabelLength) {
+			name = truncateLabel(name, maxLabelLength)
+		}
+	}
+	if tooLong(name, maxLabelLength) || tooLong(strings.TrimSpace(req.PublicAlias), maxLabelLength) {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "实例名称或公开别名不能超过 100 个字符")
+		return
 	}
 	autoStop := true
 	if req.GuardAutoStop != nil {
@@ -980,6 +1082,8 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_id", "实例 ID 无效")
 		return
 	}
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
 	inst, err := s.store.GetInstance(r.Context(), id)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "not_found", "实例不存在")
@@ -1009,10 +1113,18 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusBadRequest, "invalid_request", "实例名称不能为空")
 			return
 		}
+		if tooLong(name, maxLabelLength) {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", "实例名称不能超过 100 个字符")
+			return
+		}
 		inst.Name = name
 	}
 	if req.PublicAlias != nil {
 		inst.PublicAlias = strings.TrimSpace(*req.PublicAlias)
+		if tooLong(inst.PublicAlias, maxLabelLength) {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", "公开别名不能超过 100 个字符")
+			return
+		}
 	}
 	if req.DisplayOrder != nil {
 		inst.DisplayOrder = *req.DisplayOrder
@@ -1064,6 +1176,10 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err = s.store.UpdateInstance(r.Context(), inst); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, r, http.StatusNotFound, "not_found", "实例不存在")
+			return
+		}
 		writeError(w, r, http.StatusInternalServerError, "update_failed", "更新实例失败")
 		return
 	}
@@ -1191,6 +1307,10 @@ func (s *Server) refreshBilling(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", "请求格式错误")
 		return
 	}
+	if req.AccountID < 0 {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "账号 ID 无效")
+		return
+	}
 	jobs, err := s.engine.EnqueueBillingRefresh(r.Context(), req.AccountID)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "enqueue_failed", "创建账单刷新任务失败")
@@ -1201,7 +1321,17 @@ func (s *Server) refreshBilling(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
-	items, err := s.store.ListEvents(r.Context(), queryLimit(r, 100, 500))
+	poolID, err := queryOptionalID(r, "pool_id")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "pool_id 参数无效")
+		return
+	}
+	instanceID, err := queryOptionalID(r, "instance_id")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "instance_id 参数无效")
+		return
+	}
+	items, err := s.store.ListEventsFiltered(r.Context(), queryLimit(r, 100, 500), poolID, instanceID)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "events_failed", "读取事件失败")
 		return
@@ -1230,19 +1360,27 @@ func (s *Server) addSystemEvent(ctx context.Context, typ, severity, title, messa
 
 // ---------- helpers ----------
 
-func decodeOptionalJSON(r *http.Request, target any) error {
-	if r.Body == nil {
-		return nil
+func queryOptionalID(r *http.Request, key string) (int64, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(key))
+	if raw == "" {
+		return 0, nil
 	}
-	defer r.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, errors.New("invalid id")
+	}
+	return id, nil
+}
+
+func decodeOptionalJSON(r *http.Request, target any) error {
+	raw, err := readLimitedBody(r)
 	if err != nil {
 		return err
 	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
+	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
 		return err
@@ -1263,7 +1401,7 @@ func mapActionError(w http.ResponseWriter, r *http.Request, err error) bool {
 	switch aerr.Code {
 	case "not_found":
 		status = http.StatusNotFound
-	case "guard_latched", "data_stale_confirmation_required", "instance_transitioning", "already_running", "batch_in_progress", "still_over_threshold", "no_active_latch", "no_active_override", "single_mode_violation", "mode_switch_conflict", "account_exists", "instance_exists", "pool_exists", "last_pool":
+	case "guard_latched", "data_stale_confirmation_required", "instance_transitioning", "instance_action_pending", "already_running", "batch_in_progress", "still_over_threshold", "no_active_latch", "no_active_override", "single_mode_violation", "mode_switch_conflict", "account_exists", "instance_exists", "pool_exists", "last_pool":
 		status = http.StatusConflict
 	case "cdt_not_eligible":
 		status = http.StatusUnprocessableEntity

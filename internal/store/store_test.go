@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -154,5 +155,117 @@ func TestMonthHistoryFallsBackToRuntimeSample(t *testing.T) {
 	}
 	if len(hist.Points) != 1 || hist.Points[0].UsedGB != 5.5 {
 		t.Fatalf("expected runtime fallback point, got %#v", hist.Points)
+	}
+}
+
+func TestSavePoolSampleRetentionUsesSampleTime(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	if err = st.Initialize(ctx, "password-12345", domain.DefaultSettings()); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	acc, err := st.CreateAccount(ctx, domain.SiteChina, "测试账号", "AKID-RET", "SECRET")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	pool, err := st.CreatePool(ctx, domain.TrafficPool{AccountID: acc.ID, Scope: domain.ScopeChina, Name: "流量池", QuotaGB: 20, WarningGB: 16, StopGB: 18, GuardMode: domain.GuardModeStop})
+	if err != nil {
+		t.Fatalf("create pool: %v", err)
+	}
+	base := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, offset := range []time.Duration{0, 10 * 24 * time.Hour, 20 * 24 * time.Hour} {
+		at := base.Add(offset)
+		if err = st.SavePoolSample(ctx, pool.ID, at.In(domain.BillingZone).Format("2006-01"), 1, 5, at, map[string]float64{"cn-hangzhou": 1}, "auto"); err != nil {
+			t.Fatalf("save sample at %s: %v", at, err)
+		}
+	}
+	var kept int
+	if err = st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM traffic_samples WHERE pool_id=?`, pool.ID).Scan(&kept); err != nil {
+		t.Fatalf("count samples: %v", err)
+	}
+	if kept != 2 {
+		t.Fatalf("expected the two samples within 14 days of the latest sample to remain, got %d", kept)
+	}
+}
+
+func TestListEventsFilteredKeepsScopedAndGlobalEvents(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	seed := []domain.Event{
+		{Type: "pool5_inst7", Title: "pool5_inst7", PoolID: 5, InstanceID: 7},
+		{Type: "pool5_pool", Title: "pool5_pool", PoolID: 5},
+		{Type: "pool5_inst8", Title: "pool5_inst8", PoolID: 5, InstanceID: 8},
+		{Type: "pool6_pool", Title: "pool6_pool", PoolID: 6},
+		{Type: "global", Title: "global"},
+	}
+	for _, ev := range seed {
+		if _, err = st.AddEvent(ctx, ev); err != nil {
+			t.Fatalf("add event: %v", err)
+		}
+	}
+	items, err := st.ListEventsFiltered(ctx, 10, 5, 7)
+	if err != nil {
+		t.Fatalf("list filtered: %v", err)
+	}
+	got := map[string]bool{}
+	for _, ev := range items {
+		got[ev.Type] = true
+	}
+	for _, want := range []string{"pool5_inst7", "pool5_pool", "global"} {
+		if !got[want] {
+			t.Fatalf("missing expected event %q in %#v", want, got)
+		}
+	}
+	for _, unwanted := range []string{"pool5_inst8", "pool6_pool"} {
+		if got[unwanted] {
+			t.Fatalf("unexpected event %q in %#v", unwanted, got)
+		}
+	}
+}
+
+func TestUpdateAccountReturnsNotFoundForMissingRow(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	if err = st.UpdateAccount(context.Background(), 999, "name", domain.SiteChina, "AK", nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestEncryptsSecretsWithEncryptedPrefix(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	secret := "enc:v1:AK-secret-starting-with-prefix"
+	acc, err := st.CreateAccount(ctx, domain.SiteChina, "账号", "AKID-PREFIX", secret)
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	loaded, err := st.GetAccount(ctx, acc.ID)
+	if err != nil {
+		t.Fatalf("get account: %v", err)
+	}
+	if loaded.AccessKeySecret != secret {
+		t.Fatalf("secret round trip failed: %q", loaded.AccessKeySecret)
+	}
+	var stored string
+	if err = st.DB().QueryRowContext(ctx, `SELECT access_key_secret FROM cloud_accounts WHERE id=?`, acc.ID).Scan(&stored); err != nil {
+		t.Fatalf("query stored secret: %v", err)
+	}
+	if stored == secret || !strings.HasPrefix(stored, "enc:v1:") {
+		t.Fatalf("secret with prefix must be encrypted at rest, stored=%q", stored)
 	}
 }

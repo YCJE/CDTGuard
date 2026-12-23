@@ -47,6 +47,24 @@ func TestDueScheduledActionSimpleSimpleAndOvernight(t *testing.T) {
 	}
 }
 
+func TestDueScheduledActionAfterMidnightKeepsPreviousCycleKey(t *testing.T) {
+	loc := domain.BillingZone
+	inst := domain.Instance{ScheduleEnabled: true, ScheduleMode: domain.ScheduleSimple, StartTime: "08:00", StopTime: "23:55"}
+	// The 23:55 stop from Dec 19 caught at 00:02 on Dec 20 must stay keyed to
+	// Dec 19; claiming the Dec 20 key would suppress the Dec 20 stop later.
+	act, ok := dueScheduledAction(inst, time.Date(2026, 12, 20, 0, 2, 0, 0, loc), loc)
+	if !ok || act.Action != domain.ActionStop || act.EventKey != "schedule:0:2026-12-19:stop" {
+		t.Fatalf("expected previous-day stop key, got %#v ok=%v", act, ok)
+	}
+	act2, ok := dueScheduledAction(inst, time.Date(2026, 12, 20, 23, 56, 0, 0, loc), loc)
+	if !ok || act2.Action != domain.ActionStop || act2.EventKey != "schedule:0:2026-12-20:stop" {
+		t.Fatalf("expected current-day stop key, got %#v ok=%v", act2, ok)
+	}
+	if act.EventKey == act2.EventKey {
+		t.Fatal("compensated stop and next-day stop must use distinct event keys")
+	}
+}
+
 func TestDueScheduledActionStopTakesPrecedenceOverStart(t *testing.T) {
 	loc := domain.BillingZone
 	inst := domain.Instance{ScheduleEnabled: true, ScheduleMode: domain.ScheduleAdvanced, StartCron: "0 8 * * *", StopCron: "0 8 * * *"}

@@ -23,6 +23,7 @@ export function AccountWizard({ open, onClose, onCreated }: { open: boolean; onC
   const [instances, setInstances] = useState<DiscoveredInstance[] | null>(null)
   const [selected, setSelected] = useState<Record<string, DiscoveredInstance>>({})
   const [poolName, setPoolName] = useState('')
+  const [poolNameEdited, setPoolNameEdited] = useState(false)
   const [quotaGB, setQuotaGB] = useState(20)
   const [warningGB, setWarningGB] = useState(16)
   const [stopGB, setStopGB] = useState(18)
@@ -46,6 +47,7 @@ export function AccountWizard({ open, onClose, onCreated }: { open: boolean; onC
     setInstances(null)
     setSelected({})
     setPoolName('')
+    setPoolNameEdited(false)
     setQuotaGB(20)
     setWarningGB(16)
     setStopGB(18)
@@ -90,7 +92,7 @@ export function AccountWizard({ open, onClose, onCreated }: { open: boolean; onC
       setWarningGB(Number((defaultQuota * 0.8).toFixed(2)))
       setStopGB(Number((defaultQuota * 0.9).toFixed(2)))
       setThresholdsTouched(false)
-      if (!poolName) setPoolName(`${form.name.trim()} · ${scopeLabel(res.scope)}`)
+      if (!poolNameEdited) setPoolName(`${form.name.trim()} · ${scopeLabel(res.scope)}`)
     } catch (err) {
       setInstances(null)
       setError(errorMessage(err))
@@ -233,7 +235,7 @@ export function AccountWizard({ open, onClose, onCreated }: { open: boolean; onC
                 <input className="input" type="password" value={form.accessKeySecret} onChange={(e) => setForm({ ...form, accessKeySecret: e.target.value })} placeholder="仅保存在本机，加密存储" autoComplete="new-password" />
               </Field>
               <Field label="实例所在地域" hint="CDT 流量池按中国大陆 / 非中国大陆划分；同一账号可添加多个流量池。">
-                <select className="select" value={form.regionId} onChange={(e) => { setForm({ ...form, regionId: e.target.value }); setInstances(null); setSelected({}) }}>
+                <select className="select" value={form.regionId} onChange={(e) => { setForm({ ...form, regionId: e.target.value }); setInstances(null); setSelected({}); if (!poolNameEdited) setPoolName('') }}>
                   {REGIONS.map((r) => <option key={r.id} value={r.id}>{r.label} · {r.id}</option>)}
                 </select>
               </Field>
@@ -308,7 +310,7 @@ export function AccountWizard({ open, onClose, onCreated }: { open: boolean; onC
             <div className="form-section__title"><span><ShieldCheck size={16} /></span><div><h3>流量额度与保护线</h3><p>官方免费额度参考：中国内地 20 GB/月、非中国内地 200 GB/月；请以阿里云控制台为准并可按需修改。</p></div></div>
             <div className="form-grid form-grid--4">
               <Field label="流量池名称" className="span-2">
-                <input className="input" value={poolName} onChange={(e) => setPoolName(e.target.value)} placeholder="例如：主力账号 · 中国内地" />
+                <input className="input" value={poolName} onChange={(e) => { setPoolName(e.target.value); setPoolNameEdited(true) }} placeholder="例如：主力账号 · 中国内地" />
               </Field>
               <Field label="本月额度（GB）">
                 <input className="input" type="number" min={0.1} step="0.1" value={quotaGB} onChange={(e) => onQuotaChange(Number(e.target.value))} />

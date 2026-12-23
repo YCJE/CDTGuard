@@ -18,6 +18,7 @@ export function SetupWizard() {
     event.preventDefault()
     setError('')
     if (password.length < 10) return setError('管理员密码至少需要 10 个字符')
+    if (password.length > 256) return setError('管理员密码不能超过 256 个字符')
     if (password !== confirm) return setError('两次输入的密码不一致')
     if (!token.trim()) return setError('请输入安装时生成的一次性初始化令牌')
     setBusy(true)
@@ -62,14 +63,14 @@ export function SetupWizard() {
             <input className="input" value={token} onChange={(e) => setToken(e.target.value)} placeholder="粘贴 setup.token 内容" autoComplete="off" spellCheck={false} />
           </Field>
           <div className="form-grid form-grid--2">
-            <Field label="管理员密码" hint="至少 10 个字符">
+            <Field label="管理员密码" hint="10～256 个字符">
               <div className="input-affix">
-                <input className="input" type={show ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="设置强密码" autoComplete="new-password" />
+                <input className="input" type={show ? 'text' : 'password'} value={password} maxLength={256} onChange={(e) => setPassword(e.target.value)} placeholder="设置强密码" autoComplete="new-password" />
                 <button type="button" className="input-affix__btn" onClick={() => setShow((v) => !v)} aria-label={show ? '隐藏密码' : '显示密码'}>{show ? <EyeOff size={16} /> : <Eye size={16} />}</button>
               </div>
             </Field>
             <Field label="确认密码">
-              <input className="input" type={show ? 'text' : 'password'} value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder="再次输入密码" autoComplete="new-password" />
+              <input className="input" type={show ? 'text' : 'password'} value={confirm} maxLength={256} onChange={(e) => setConfirm(e.target.value)} placeholder="再次输入密码" autoComplete="new-password" />
             </Field>
           </div>
           <div className="field">

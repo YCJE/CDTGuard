@@ -28,7 +28,14 @@ function readCookie(name: string): string {
   const parts = document.cookie.split(';')
   for (const part of parts) {
     const [rawKey, ...rest] = part.trim().split('=')
-    if (rawKey === name) return decodeURIComponent(rest.join('='))
+    if (rawKey === name) {
+      const raw = rest.join('=')
+      try {
+        return decodeURIComponent(raw)
+      } catch {
+        return raw
+      }
+    }
   }
   return ''
 }

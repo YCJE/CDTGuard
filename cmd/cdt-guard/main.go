@@ -27,6 +27,7 @@ import (
 	"cdtguard/internal/engine"
 	"cdtguard/internal/httpapi"
 	"cdtguard/internal/notify"
+	"cdtguard/internal/security"
 	"cdtguard/internal/store"
 	"cdtguard/internal/web"
 )
@@ -188,7 +189,9 @@ func runServe(args []string) int {
 	server := &http.Server{
 		Addr: cfg.Listen, Handler: api.Handler(),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
-		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20,
+		// Discovery/verification handlers may call the Aliyun API with retries;
+		// allow enough write time so a slow upstream does not truncate responses.
+		WriteTimeout: 90 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20,
 	}
 	serveErrCh := make(chan error, 1)
 	go func() {
@@ -247,9 +250,8 @@ func runHealthcheck(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	port := normalizePort(cfg.Listen)
 	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get("http://127.0.0.1" + port + "/healthz")
+	resp, err := client.Get(healthcheckURL(cfg.Listen))
 	if err != nil || resp.StatusCode != http.StatusOK {
 		if resp != nil {
 			resp.Body.Close()
@@ -261,14 +263,28 @@ func runHealthcheck(args []string) int {
 	return 0
 }
 
-func normalizePort(listen string) string {
+// healthcheckURL probes the same address the server listens on. Wildcard
+// listeners are mapped to loopback; specific bind addresses (for example a
+// private IP or ::1) are dialed directly instead of assuming 127.0.0.1.
+func healthcheckURL(listen string) string {
+	listen = strings.TrimSpace(listen)
 	if strings.HasPrefix(listen, ":") {
-		return listen
+		return "http://127.0.0.1" + listen + "/healthz"
 	}
-	if _, port, err := net.SplitHostPort(listen); err == nil {
-		return ":" + port
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		if strings.HasPrefix(listen, "[") && strings.HasSuffix(listen, "]") {
+			return "http://" + listen + ":43210/healthz"
+		}
+		return "http://127.0.0.1:43210/healthz"
 	}
-	return ":43210"
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/healthz"
 }
 
 func runSetupToken(args []string) int {
@@ -323,8 +339,8 @@ func runResetPassword(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	if len([]rune(password)) < 10 {
-		fmt.Fprintln(os.Stderr, "密码至少需要 10 个字符")
+	if err := security.ValidatePassword(password); err != nil {
+		fmt.Fprintf(os.Stderr, "密码长度需为 %d～%d 个字符\n", security.MinPasswordLength, security.MaxPasswordLength)
 		return 1
 	}
 	st, err := store.OpenCLI(cfg.DataDir)

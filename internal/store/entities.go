@@ -107,18 +107,25 @@ func (s *Store) UpdateAccount(ctx context.Context, id int64, name, siteType, akI
 		}
 		enc = &value
 	}
+	var res sql.Result
 	var err error
 	if enc != nil {
-		_, err = s.db.ExecContext(ctx, `UPDATE cloud_accounts SET name=?, site_type=?, access_key_id=?, access_key_secret=?, updated_at=? WHERE id=? AND deleted_at IS NULL`,
+		res, err = s.db.ExecContext(ctx, `UPDATE cloud_accounts SET name=?, site_type=?, access_key_id=?, access_key_secret=?, updated_at=? WHERE id=? AND deleted_at IS NULL`,
 			strings.TrimSpace(name), siteType, strings.TrimSpace(akID), *enc, unixNow(), id)
 	} else {
-		_, err = s.db.ExecContext(ctx, `UPDATE cloud_accounts SET name=?, site_type=?, access_key_id=?, updated_at=? WHERE id=? AND deleted_at IS NULL`,
+		res, err = s.db.ExecContext(ctx, `UPDATE cloud_accounts SET name=?, site_type=?, access_key_id=?, updated_at=? WHERE id=? AND deleted_at IS NULL`,
 			strings.TrimSpace(name), siteType, strings.TrimSpace(akID), unixNow(), id)
 	}
 	if isUniqueErr(err) {
 		return ErrConflict
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) UpdateAccountHealth(ctx context.Context, id int64, verifiedAt *time.Time, lastErr string) error {
@@ -337,7 +344,10 @@ func (s *Store) SavePoolSample(ctx context.Context, poolID int64, month string, 
 			poolID, unix(day), month, usedGB); err != nil {
 			return err
 		}
-		cutoff := unixNow() - int64((14 * 24 * time.Hour).Seconds())
+		// Retention is relative to the sample time, not the wall clock, so
+		// backfilled or delayed samples are not pruned on insertion and tests
+		// with a controlled clock behave deterministically.
+		cutoff := unix(fetchedAt) - int64((14 * 24 * time.Hour).Seconds())
 		_, err = tx.ExecContext(ctx, `DELETE FROM traffic_samples WHERE pool_id=? AND sampled_at < ?`, poolID, cutoff)
 		return err
 	})

@@ -27,7 +27,9 @@ type Engine struct {
 	locks    sync.Map
 	now      func() time.Time
 
-	batchMu         sync.Mutex
+	// actionMu serializes action/batch enqueue validation so concurrent requests
+	// cannot both observe "no pending job" and enqueue conflicting work.
+	actionMu        sync.Mutex
 	lastMaintenance time.Time
 }
 
@@ -242,7 +244,7 @@ func (e *Engine) Tick(ctx context.Context, now time.Time) error {
 		latched := latchActive(latches, inst.PoolID)
 
 		scheduledStart := false
-		if action, ok := dueScheduledAction(inst, now, loc); ok {
+		if action, ok := dueScheduledAction(inst, now, loc); ok && !(action.Action == domain.ActionStart && inst.ManualHold) {
 			claimed, claimErr := e.store.ClaimActionEvent(ctx, action.EventKey, pool.ID, inst.ID, "schedule_"+action.Action, month, action.Action)
 			if claimErr != nil {
 				e.logger.Error("claim schedule event failed", "error", claimErr)
@@ -428,6 +430,11 @@ func (e *Engine) notificationWorker(ctx context.Context) {
 				_ = e.store.FailOutbox(ctx, *item, cfgErr.Error())
 				continue
 			}
+			if !channelEnabled(settings.Notifications, item.Channel) {
+				// The channel was disabled after this alert was queued; drop it.
+				_ = e.store.CompleteOutbox(ctx, item.ID)
+				continue
+			}
 			sendCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			sendErr := e.notifier.Send(sendCtx, item.Channel, event, settings.Notifications)
 			cancel()
@@ -438,6 +445,15 @@ func (e *Engine) notificationWorker(ctx context.Context) {
 			_ = e.store.CompleteOutbox(ctx, item.ID)
 		}
 	}
+}
+
+func channelEnabled(cfg domain.NotificationConfig, channel string) bool {
+	for _, enabled := range notify.EnabledChannels(cfg) {
+		if enabled == channel {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------- test notification job ----------

@@ -19,14 +19,38 @@ func (e *Engine) EnqueuePoolRefresh(ctx context.Context, poolID int64) (domain.J
 		}
 		return domain.Job{}, err
 	}
-	if job, ok, err := e.store.FindActiveJob(ctx, domain.JobRefreshPool, 0, poolID, 0); err == nil && ok {
+	// Serialize the check-and-enqueue so concurrent refresh requests reuse one
+	// active job. No time-bucketed unique_key is used: EnqueueJob returns an
+	// existing job on key collision even when it already completed, which would
+	// make a second manual refresh within the same bucket a silent no-op.
+	unlock := e.lockFor(fmt.Sprintf("refresh-enqueue:%d", poolID))
+	defer unlock()
+	if job, ok, err := e.store.FindActiveJob(ctx, domain.JobRefreshPool, 0, poolID, 0); err != nil {
+		return domain.Job{}, err
+	} else if ok {
 		return job, nil
 	}
-	if job, ok, err := e.store.FindActiveJob(ctx, domain.JobMonitorPool, 0, poolID, 0); err == nil && ok {
+	if job, ok, err := e.store.FindActiveJob(ctx, domain.JobMonitorPool, 0, poolID, 0); err != nil {
+		return domain.Job{}, err
+	} else if ok {
 		return job, nil
 	}
-	key := fmt.Sprintf("refresh:%d:%d", poolID, e.now().Unix()/5)
-	job, _, err := e.enqueue(ctx, domain.Job{Type: domain.JobRefreshPool, PoolID: poolID, UniqueKey: key})
+	job, _, err := e.enqueue(ctx, domain.Job{Type: domain.JobRefreshPool, PoolID: poolID})
+	return job, err
+}
+
+// EnqueuePoolRecheck always queues a fresh refresh job for a pool, even when a
+// monitor/refresh job is already running. Used after administrative changes
+// (threshold/mode edits, re-arm) so the new policy is evaluated promptly
+// instead of reusing an in-flight job that already passed evaluation.
+func (e *Engine) EnqueuePoolRecheck(ctx context.Context, poolID int64) (domain.Job, error) {
+	if _, err := e.store.GetPool(ctx, poolID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return domain.Job{}, &ActionError{Code: "not_found", Message: "流量池不存在"}
+		}
+		return domain.Job{}, err
+	}
+	job, _, err := e.enqueue(ctx, domain.Job{Type: domain.JobRefreshPool, PoolID: poolID})
 	return job, err
 }
 
@@ -54,7 +78,7 @@ func (e *Engine) ResolveLatchAfterConfig(ctx context.Context, poolID int64) erro
 	settings, _ := e.store.GetSettings(ctx)
 	e.emitEvent(ctx, &settings, domain.Event{Type: "guard_resolved", Severity: "info", Title: "熔断锁存已解除",
 		Message: fmt.Sprintf("流量池 %s 的额度或停机线已调整，当前用量低于新的停机线，熔断锁存已解除。已停机的实例不会自动开机。", pool.Name),
-		PoolID: pool.ID}, false)
+		PoolID:  pool.ID}, false)
 	return nil
 }
 
@@ -62,6 +86,9 @@ func (e *Engine) ResolveLatchAfterConfig(ctx context.Context, poolID int64) erro
 func (e *Engine) DiscoverInstances(ctx context.Context, siteType, akID, akSecret, region string) ([]domain.DiscoveredInstance, error) {
 	if akID == "" || akSecret == "" || region == "" {
 		return nil, &ActionError{Code: "invalid_request", Message: "AccessKey ID、Secret 和地域不能为空"}
+	}
+	if !aliyun.ValidRegion(region) {
+		return nil, &ActionError{Code: "invalid_request", Message: "地域 ID 格式无效"}
 	}
 	cred := aliyun.Credentials{SiteType: siteType, AccessKeyID: akID, AccessKeySecret: akSecret}
 	infos, err := e.provider.DiscoverInstances(ctx, cred, region)
@@ -83,6 +110,9 @@ func (e *Engine) DiscoverInstances(ctx context.Context, siteType, akID, akSecret
 func (e *Engine) VerifyInstances(ctx context.Context, siteType, akID, akSecret, region string, ids []string) ([]aliyun.InstanceInfo, error) {
 	if akID == "" || akSecret == "" || region == "" || len(ids) == 0 {
 		return nil, &ActionError{Code: "invalid_request", Message: "缺少账号或实例信息"}
+	}
+	if !aliyun.ValidRegion(region) {
+		return nil, &ActionError{Code: "invalid_request", Message: "地域 ID 格式无效"}
 	}
 	cred := aliyun.Credentials{SiteType: siteType, AccessKeyID: akID, AccessKeySecret: akSecret}
 	infos, err := e.provider.GetInstances(ctx, cred, region, ids)

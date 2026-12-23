@@ -268,6 +268,18 @@ func (e *Engine) evaluateGuard(ctx context.Context, settings *domain.Settings, p
 			return
 		}
 		if fresh {
+			// Pool settings may have changed while this monitor cycle was
+			// fetching traffic (config updates run without the pool lock). If
+			// the latest configuration no longer calls for a latch, resolve the
+			// one we just armed instead of leaving a stale latch behind.
+			if latest, getErr := e.store.GetPool(ctx, pool.ID); getErr == nil {
+				if latest.GuardPaused || latest.GuardMode != domain.GuardModeStop || latest.StopGB <= 0 || rt.UsedGB < latest.StopGB {
+					_ = e.store.SetLatchState(ctx, pool.ID, month, domain.LatchResolved, "config_changed")
+					return
+				}
+			} else if errors.Is(getErr, store.ErrNotFound) {
+				return
+			}
 			e.emitEvent(ctx, settings, domain.Event{
 				Type: "guard_triggered", Severity: "critical", Title: "流量达到停机线，触发熔断",
 				Message: fmt.Sprintf("流量池 %s 已用 %.2fGB / %.2fGB（%.2f%%），达到停机线 %.2fGB，已触发熔断并锁存至本账期结束。",

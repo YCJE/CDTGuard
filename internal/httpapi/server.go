@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -211,8 +212,22 @@ func createSetupToken(ctx context.Context, st *store.Store, dataDir string) (str
 		return "", err
 	}
 	tokenPath := filepath.Join(dataDir, "setup.token")
-	tmp := tokenPath + ".tmp"
-	if err = os.WriteFile(tmp, []byte(token+"\n"), 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dataDir, ".setup-token-*")
+	if err != nil {
+		return "", err
+	}
+	tmp := tmpFile.Name()
+	if _, err = tmpFile.WriteString(token + "\n"); err != nil {
+		tmpFile.Close()
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err = tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err = os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
 		return "", err
 	}
 	if err = os.Rename(tmp, tokenPath); err != nil {
@@ -231,9 +246,9 @@ func writeJSON(w http.ResponseWriter, r *http.Request, status int, value any) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Vary", "Accept-Encoding")
 	if acceptsGzip(r) && len(raw) > 512 {
 		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Set("Vary", "Accept-Encoding")
 		w.WriteHeader(status)
 		if r.Method != http.MethodHead {
 			gz := gzip.NewWriter(w)
@@ -252,7 +267,26 @@ func acceptsGzip(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	return strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip")
+	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		fields := strings.Split(strings.ToLower(part), ";")
+		encoding := strings.TrimSpace(fields[0])
+		if encoding != "gzip" && encoding != "*" {
+			continue
+		}
+		quality := 1.0
+		for _, param := range fields[1:] {
+			param = strings.TrimSpace(param)
+			if strings.HasPrefix(param, "q=") {
+				if parsed, err := strconv.ParseFloat(strings.TrimPrefix(param, "q="), 64); err == nil {
+					quality = parsed
+				}
+			}
+		}
+		if quality > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func writeJSONConditional(w http.ResponseWriter, r *http.Request, cacheControl string, value any) {
@@ -264,6 +298,9 @@ func writeJSONConditional(w http.ResponseWriter, r *http.Request, cacheControl s
 	sum := sha256.Sum256(raw)
 	etag := fmt.Sprintf(`W/"%s"`, hex.EncodeToString(sum[:16]))
 	w.Header().Set("ETag", etag)
+	// Vary must also be present on 304 responses so caches keep encoding
+	// variants separate across conditional revalidation.
+	w.Header().Set("Vary", "Accept-Encoding")
 	if cacheControl != "" {
 		w.Header().Set("Cache-Control", cacheControl)
 	}
@@ -274,7 +311,6 @@ func writeJSONConditional(w http.ResponseWriter, r *http.Request, cacheControl s
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if acceptsGzip(r) && len(raw) > 512 {
 		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Set("Vary", "Accept-Encoding")
 		w.WriteHeader(http.StatusOK)
 		if r.Method != http.MethodHead {
 			gz := gzip.NewWriter(w)
@@ -306,12 +342,39 @@ func ifNoneMatchMatches(headerValues []string, current string) bool {
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, r, status, map[string]any{"error": code, "message": message})
 }
 
-func decodeJSON(r *http.Request, target any) error {
+const maxRequestBodyBytes = 1 << 20
+
+var errRequestBodyTooLarge = errors.New("request body too large")
+
+// readLimitedBody reads the whole request body and rejects anything over
+// maxRequestBodyBytes. Reading limit+1 byte avoids the LimitReader truncation
+// bug where a complete JSON value followed by more than 1 MiB of whitespace or
+// trailing data could be accepted.
+func readLimitedBody(r *http.Request) ([]byte, error) {
+	if r.Body == nil {
+		return nil, nil
+	}
 	defer r.Body.Close()
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxRequestBodyBytes {
+		return nil, errRequestBodyTooLarge
+	}
+	return raw, nil
+}
+
+func decodeJSON(r *http.Request, target any) error {
+	raw, err := readLimitedBody(r)
+	if err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
 		return err
@@ -374,16 +437,46 @@ func (s *Server) clientIP(r *http.Request) string {
 		remoteHost = r.RemoteAddr
 	}
 	remoteHost = strings.TrimSpace(remoteHost)
-	if s.isTrustedProxy(remoteHost) {
-		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-			first := strings.TrimSpace(strings.Split(forwarded, ",")[0])
-			if ip := net.ParseIP(first); ip != nil {
-				return ip.String()
+	remoteIP := net.ParseIP(remoteHost)
+	if !s.isTrustedProxy(remoteHost) {
+		if remoteIP != nil {
+			return remoteIP.String()
+		}
+		return remoteHost
+	}
+	// Walk X-Forwarded-For from right to left. Proxies append the address they
+	// observed, so entries further left may be supplied by the client (for
+	// example nginx $proxy_add_x_forwarded_for preserves client headers). Only
+	// the first untrusted address nearest the proxy is trustworthy.
+	var chain []string
+	for _, header := range r.Header.Values("X-Forwarded-For") {
+		for _, part := range strings.Split(header, ",") {
+			if entry := strings.TrimSpace(part); entry != "" {
+				chain = append(chain, entry)
 			}
 		}
 	}
-	if ip := net.ParseIP(remoteHost); ip != nil {
-		return ip.String()
+	for i := len(chain) - 1; i >= 0; i-- {
+		ip := net.ParseIP(chain[i])
+		if ip == nil {
+			// A malformed entry nearest the proxy invalidates everything to its
+			// left; fall back to the peer address instead of trusting spoofable data.
+			if remoteIP != nil {
+				return remoteIP.String()
+			}
+			return remoteHost
+		}
+		if !s.isTrustedProxy(ip.String()) {
+			return ip.String()
+		}
+	}
+	if len(chain) > 0 {
+		if ip := net.ParseIP(chain[0]); ip != nil {
+			return ip.String()
+		}
+	}
+	if remoteIP != nil {
+		return remoteIP.String()
 	}
 	return remoteHost
 }
@@ -539,7 +632,7 @@ func (s *Server) audit(r *http.Request, actor, action, targetType string, target
 func (s *Server) staticHandler() http.Handler {
 	fileServer := http.FileServer(http.FS(s.assets))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") {
+		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
 			writeError(w, r, http.StatusNotFound, "not_found", "接口不存在")
 			return
 		}

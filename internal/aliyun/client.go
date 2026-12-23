@@ -120,6 +120,32 @@ func TrafficClass(region string) string {
 	return domain.ScopeInternational
 }
 
+// ValidRegion reports whether region looks like an Aliyun region ID
+// (for example cn-hangzhou or ap-southeast-1). Region IDs are embedded in the
+// ECS API host name, so untrusted input must never contain URL separators.
+func ValidRegion(region string) bool {
+	region = strings.TrimSpace(region)
+	if len(region) < 2 || len(region) > 32 {
+		return false
+	}
+	if region[0] < 'a' || region[0] > 'z' {
+		return false
+	}
+	if region[len(region)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(region); i++ {
+		c := region[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validRegion(region string) bool { return ValidRegion(region) }
+
 func sameCDTBillingMonth(a, b time.Time) bool {
 	ta, tb := a.In(domain.BillingZone), b.In(domain.BillingZone)
 	return ta.Year() == tb.Year() && ta.Month() == tb.Month()
@@ -134,6 +160,9 @@ func (c *Client) GetTraffic(ctx context.Context, cred Credentials, scope string)
 	cred = cred.normalized()
 	if cred.AccessKeyID == "" || cred.AccessKeySecret == "" {
 		return TrafficResult{}, errors.New("access key is not configured")
+	}
+	if scope != domain.ScopeChina && scope != domain.ScopeInternational {
+		return TrafficResult{}, errors.New("invalid traffic scope")
 	}
 	byRegion, fetchedAt, err := c.getAllTraffic(ctx, cred)
 	if err != nil {
@@ -156,7 +185,9 @@ func roundGB(v float64) float64 {
 }
 
 func (c *Client) getAllTraffic(ctx context.Context, cred Credentials) (map[string]float64, time.Time, error) {
-	key := cred.AccessKeyID
+	// Include the site type in the cache key: the same AccessKey ID string can
+	// exist independently on the China and International sites.
+	key := cred.SiteType + ":" + cred.AccessKeyID
 	now := time.Now()
 	c.trafficMu.Lock()
 	if cached, ok := c.traffic[key]; ok &&
@@ -242,6 +273,9 @@ func (c *Client) DiscoverInstances(ctx context.Context, cred Credentials, region
 	if region == "" {
 		return nil, errors.New("region_id is required")
 	}
+	if !validRegion(region) {
+		return nil, errors.New("invalid region_id")
+	}
 	var all []InstanceInfo
 	seenTokens := map[string]bool{}
 	nextToken := ""
@@ -257,6 +291,7 @@ func (c *Client) DiscoverInstances(ctx context.Context, cred Credentials, region
 		all = append(all, parseInstances(result, region)...)
 		token := stringValue(result["NextToken"])
 		if token == "" {
+			nextToken = ""
 			break
 		}
 		if token == nextToken || seenTokens[token] {
@@ -264,6 +299,9 @@ func (c *Client) DiscoverInstances(ctx context.Context, cred Credentials, region
 		}
 		seenTokens[token] = true
 		nextToken = token
+	}
+	if nextToken != "" {
+		return nil, errors.New("aliyun DescribeInstances pagination exceeded safety limit")
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].InstanceID < all[j].InstanceID })
 	return all, nil
@@ -275,6 +313,9 @@ func (c *Client) GetInstances(ctx context.Context, cred Credentials, region stri
 	region = strings.TrimSpace(region)
 	if region == "" {
 		return nil, errors.New("region_id is required")
+	}
+	if !validRegion(region) {
+		return nil, errors.New("invalid region_id")
 	}
 	if len(instanceIDs) == 0 {
 		return c.DiscoverInstances(ctx, cred, region)
@@ -305,6 +346,7 @@ func (c *Client) GetInstances(ctx context.Context, cred Credentials, region stri
 			all = append(all, parseInstances(result, region)...)
 			token := stringValue(result["NextToken"])
 			if token == "" {
+				nextToken = ""
 				break
 			}
 			if token == nextToken || seenTokens[token] {
@@ -312,6 +354,9 @@ func (c *Client) GetInstances(ctx context.Context, cred Credentials, region stri
 			}
 			seenTokens[token] = true
 			nextToken = token
+		}
+		if nextToken != "" {
+			return nil, errors.New("aliyun DescribeInstances pagination exceeded safety limit")
 		}
 	}
 	return all, nil
@@ -421,8 +466,16 @@ func EvaluateEligibility(info InstanceInfo) (bool, string) {
 
 func (c *Client) ControlInstance(ctx context.Context, cred Credentials, region, instanceID, action, stopMode string) error {
 	cred = cred.normalized()
+	region = strings.TrimSpace(region)
+	instanceID = strings.TrimSpace(instanceID)
 	if instanceID == "" || region == "" {
 		return errors.New("region_id and instance_id are required")
+	}
+	if !validRegion(region) {
+		return errors.New("invalid region_id")
+	}
+	if len(instanceID) > 128 || strings.ContainsAny(instanceID, " \t\r\n") {
+		return errors.New("invalid instance_id")
 	}
 	params := map[string]string{"RegionId": region, "InstanceId": instanceID}
 	apiAction := "StartInstance"
@@ -464,9 +517,20 @@ func (c *Client) GetBalance(ctx context.Context, cred Credentials) (BillingBalan
 	if err != nil {
 		return BillingBalance{}, err
 	}
-	data, _ := result["Data"].(map[string]any)
+	data, ok := result["Data"].(map[string]any)
+	if !ok {
+		return BillingBalance{}, errors.New("aliyun QueryAccountBalance response missing Data")
+	}
+	rawAmount, ok := data["AvailableAmount"]
+	if !ok || rawAmount == nil {
+		return BillingBalance{}, errors.New("aliyun QueryAccountBalance response missing AvailableAmount")
+	}
+	amount, err := moneyNumber(rawAmount)
+	if err != nil {
+		return BillingBalance{}, fmt.Errorf("aliyun QueryAccountBalance invalid AvailableAmount: %w", err)
+	}
 	balance := BillingBalance{
-		Amount:   number(data["AvailableAmount"]),
+		Amount:   amount,
 		Currency: stringValue(data["Currency"]),
 	}
 	if balance.Currency == "" {
@@ -476,6 +540,37 @@ func (c *Client) GetBalance(ctx context.Context, cred Credentials) (BillingBalan
 		balance.Currency = bss.currency
 	}
 	return balance, nil
+}
+
+// moneyNumber parses a monetary JSON field and rejects malformed or non-finite values.
+func moneyNumber(value any) (float64, error) {
+	var parsed float64
+	switch typed := value.(type) {
+	case float64:
+		parsed = typed
+	case json.Number:
+		v, err := typed.Float64()
+		if err != nil {
+			return 0, err
+		}
+		parsed = v
+	case string:
+		v, err := strconv.ParseFloat(strings.TrimSpace(typed), 64)
+		if err != nil {
+			return 0, err
+		}
+		parsed = v
+	case int:
+		parsed = float64(typed)
+	case int64:
+		parsed = float64(typed)
+	default:
+		return 0, fmt.Errorf("unsupported numeric value %v", value)
+	}
+	if math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+		return 0, errors.New("non-finite amount")
+	}
+	return parsed, nil
 }
 
 // GetInstanceBills fetches the whole account's instance bill for one month in a
@@ -520,6 +615,7 @@ func (c *Client) GetInstanceBills(ctx context.Context, cred Credentials, cycle s
 		}
 		token := stringValue(firstNonNil(data["NextToken"], result["NextToken"]))
 		if token == "" {
+			nextToken = ""
 			break
 		}
 		if seenTokens[token] || token == nextToken {
@@ -527,6 +623,9 @@ func (c *Client) GetInstanceBills(ctx context.Context, cred Credentials, cycle s
 		}
 		seenTokens[token] = true
 		nextToken = token
+	}
+	if nextToken != "" {
+		return BillingCosts{}, errors.New("aliyun DescribeInstanceBill pagination exceeded safety limit")
 	}
 	for _, value := range out.ByItem {
 		out.Total += value
@@ -583,6 +682,7 @@ func (c *Client) GetCDTBill(ctx context.Context, cred Credentials, cycle string)
 		}
 		token := stringValue(firstNonNil(data["NextToken"], result["NextToken"]))
 		if token == "" {
+			nextToken = ""
 			break
 		}
 		if seenTokens[token] || token == nextToken {
@@ -590,6 +690,9 @@ func (c *Client) GetCDTBill(ctx context.Context, cred Credentials, cycle string)
 		}
 		seenTokens[token] = true
 		nextToken = token
+	}
+	if nextToken != "" {
+		return BillingCosts{}, errors.New("aliyun QueryAccountBill pagination exceeded safety limit")
 	}
 	out.Total = roundMoney(out.Total)
 	return out, nil
@@ -622,6 +725,11 @@ func (c *Client) call(ctx context.Context, accessKeyID, secret, region, host, ve
 }
 
 func (c *Client) callOnce(ctx context.Context, accessKeyID, secret, region, host, version, action string, extras map[string]string) (map[string]any, bool, error) {
+	// Defense in depth: every request must target an *.aliyuncs.com endpoint and
+	// never follow a user-controlled region into another host.
+	if !strings.HasSuffix(host, ".aliyuncs.com") || strings.ContainsAny(host, "/\\?#@ \t\r\n") {
+		return nil, false, fmt.Errorf("invalid aliyun endpoint host %q", host)
+	}
 	params := map[string]string{
 		"AccessKeyId":      accessKeyID,
 		"Action":           action,
@@ -685,10 +793,14 @@ func isSuccessCode(code string) bool {
 }
 
 func compactMessage(result map[string]any, raw []byte) string {
-	if message := stringValue(result["Message"]); message != "" {
-		return message
+	message := stringValue(result["Message"])
+	if message == "" {
+		message = string(raw)
 	}
-	return string(raw)
+	if runes := []rune(message); len(runes) > 500 {
+		message = string(runes[:500]) + "…"
+	}
+	return message
 }
 
 func isRetryableTimestampError(code, message string) bool {

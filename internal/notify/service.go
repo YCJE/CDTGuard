@@ -69,7 +69,9 @@ func sendEmail(ctx context.Context, cfg domain.EmailConfig, event domain.Notific
 	hostPort := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	var client *smtp.Client
-	if strings.EqualFold(cfg.Security, "ssl") || cfg.Port == 465 {
+	// Explicit security=none must stay plaintext even on port 465; only the
+	// default/empty security option relies on the implicit port-465 SSL rule.
+	if strings.EqualFold(cfg.Security, "ssl") || (strings.TrimSpace(cfg.Security) == "" && cfg.Port == 465) {
 		conn, err := tls.DialWithDialer(dialer, "tcp", hostPort, &tls.Config{ServerName: cfg.Host, MinVersion: tls.VersionTLS12})
 		if err != nil {
 			return err
@@ -172,20 +174,35 @@ func (s *Service) httpClientFor(rawProxy string) (*http.Client, error) {
 	switch strings.ToLower(parsed.Scheme) {
 	case "socks5", "socks5h":
 		addr := parsed.Host
+		if parsed.Port() == "" {
+			addr = net.JoinHostPort(parsed.Hostname(), "1080")
+		}
 		var auth *xproxy.Auth
 		if parsed.User != nil {
 			password, _ := parsed.User.Password()
 			auth = &xproxy.Auth{User: parsed.User.Username(), Password: password}
 		}
-		dialer, err := xproxy.SOCKS5("tcp", addr, auth, xproxy.Direct)
+		// Use a bounded forward dialer and propagate the request context so a
+		// blackholed proxy cannot block the single notification worker forever.
+		// The x/net SOCKS5 dialer implements ContextDialer on its concrete type;
+		// its deprecated Dial method would ignore ctx and use context.Background.
+		dialer, err := xproxy.SOCKS5("tcp", addr, auth, &net.Dialer{Timeout: 10 * time.Second})
 		if err != nil {
 			return nil, err
 		}
-		return &http.Client{Timeout: 12 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return dialer.Dial(network, address)
-		}}}, nil
+		// These clients are created per notification and must not leave idle
+		// connections (and their read-loop goroutines) behind after the request.
+		return &http.Client{Timeout: 12 * time.Second, Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				if contextDialer, ok := dialer.(xproxy.ContextDialer); ok {
+					return contextDialer.DialContext(ctx, network, address)
+				}
+				return dialer.Dial(network, address)
+			},
+		}}, nil
 	case "http", "https":
-		return &http.Client{Timeout: 12 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(parsed)}}, nil
+		return &http.Client{Timeout: 12 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(parsed), DisableKeepAlives: true}}, nil
 	default:
 		return nil, fmt.Errorf("unsupported proxy scheme %q", parsed.Scheme)
 	}
@@ -214,9 +231,22 @@ func (s *Service) sendTelegram(ctx context.Context, cfg domain.TelegramConfig, e
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("telegram HTTP %d: %s", resp.StatusCode, redactSecret(strings.TrimSpace(string(body)), cfg.Token))
+		return fmt.Errorf("telegram HTTP %d: %s", resp.StatusCode, truncateErrorText(redactSecret(strings.TrimSpace(string(body)), cfg.Token), 300))
 	}
 	return nil
+}
+
+// truncateErrorText keeps remote error bodies short before they are stored in
+// job/outbox errors and shown in the UI.
+func truncateErrorText(text string, max int) string {
+	if max <= 0 {
+		return text
+	}
+	runes := []rune(text)
+	if len(runes) <= max {
+		return text
+	}
+	return string(runes[:max]) + "…"
 }
 
 func redactSecret(text, secret string) string {
@@ -256,7 +286,7 @@ func (s *Service) sendWebhook(ctx context.Context, cfg domain.WebhookConfig, eve
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("webhook HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("webhook HTTP %d: %s", resp.StatusCode, truncateErrorText(strings.TrimSpace(string(body)), 300))
 	}
 	return nil
 }

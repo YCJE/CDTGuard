@@ -70,8 +70,32 @@ func (e *Engine) EnqueueInstanceAction(ctx context.Context, instanceID int64, ac
 		}
 		return domain.Job{}, err
 	}
-	if active, ok, err := e.store.FindActiveJob(ctx, domain.JobInstanceAction, 0, 0, instanceID); err == nil && ok {
-		return active, nil
+	e.actionMu.Lock()
+	defer e.actionMu.Unlock()
+	if active, ok, err := e.store.FindActiveJob(ctx, domain.JobInstanceAction, 0, 0, instanceID); err != nil {
+		return domain.Job{}, err
+	} else if ok {
+		var pending actionPayload
+		// Only reuse an identical manual request (double-click idempotency).
+		// Automatic jobs have different side effects (manual_hold, allow_stale),
+		// so they must not be returned as if a manual action had been accepted.
+		sameRequest := json.Unmarshal([]byte(active.Payload), &pending) == nil &&
+			strings.EqualFold(pending.Action, action) &&
+			pending.Source == domain.SourceManual
+		if sameRequest && action == domain.ActionStart && pending.AllowStale != allowStale {
+			sameRequest = false
+		}
+		if sameRequest {
+			return active, nil
+		}
+		// A different action/job is already queued/running for this instance;
+		// never hand back an unrelated job as if the requested action succeeded.
+		return domain.Job{}, &ActionError{Code: "instance_action_pending", Message: "该实例有其它动作正在执行，请稍后再试"}
+	}
+	if inBatch, err := e.instanceInActiveBatch(ctx, instanceID); err != nil {
+		return domain.Job{}, err
+	} else if inBatch {
+		return domain.Job{}, &ActionError{Code: "instance_action_pending", Message: "该实例正在执行批量任务，请稍后再试"}
 	}
 	rt, _, err := e.store.GetInstanceRuntime(ctx, instanceID)
 	if err != nil {
@@ -104,6 +128,31 @@ func (e *Engine) EnqueueInstanceAction(ctx context.Context, instanceID int64, ac
 	payload, _ := json.Marshal(actionPayload{InstanceID: instanceID, Action: action, Source: domain.SourceManual, AllowStale: allowStale})
 	job, _, err := e.enqueue(ctx, domain.Job{Type: domain.JobInstanceAction, PoolID: inst.PoolID, InstanceID: inst.ID, Payload: string(payload)})
 	return job, err
+}
+
+// instanceInActiveBatch reports whether a queued/running start/stop batch
+// includes the instance. Manual actions are rejected to avoid ordering races
+// between a batch item and a single-instance job.
+func (e *Engine) instanceInActiveBatch(ctx context.Context, instanceID int64) (bool, error) {
+	jobs, err := e.store.ListActiveJobs(ctx, domain.JobBatch)
+	if err != nil {
+		return false, err
+	}
+	for _, job := range jobs {
+		var req BatchRequest
+		if json.Unmarshal([]byte(job.Payload), &req) != nil {
+			continue
+		}
+		if req.Action != domain.ActionStart && req.Action != domain.ActionStop {
+			continue
+		}
+		for _, id := range req.InstanceIDs {
+			if id == instanceID {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func (e *Engine) runActionJob(ctx context.Context, job domain.Job) (string, error) {
@@ -188,6 +237,11 @@ func (e *Engine) executeInstanceAction(ctx context.Context, p actionPayload) (st
 			}
 			return "实例正在停止，跳过", true, nil
 		}
+		// Automatic sources must never start an instance the admin manually
+		// stopped. This also covers jobs that were queued before the hold was set.
+		if !isManual && inst.ManualHold {
+			return "实例处于人工停机状态，跳过自动开机", true, nil
+		}
 		if latched {
 			if isManual {
 				return "", false, &ActionError{Code: "guard_latched", Message: "流量熔断锁存中，请先解除熔断或选择本月放行"}
@@ -226,6 +280,11 @@ func (e *Engine) executeInstanceAction(ctx context.Context, p actionPayload) (st
 		}
 		if isManual {
 			_ = e.store.SetManualHold(ctx, inst.ID, false, nil)
+			// A manual start takes the instance out of guard-stop recovery:
+			// next month's auto-recover only targets instances still stopped by guard.
+			if inst.GuardStoppedMonth != "" {
+				_ = e.store.SetGuardStoppedMonth(ctx, inst.ID, "")
+			}
 		}
 		switch p.Source {
 		case domain.SourceAutoRecover:
@@ -381,8 +440,8 @@ func (e *Engine) EnqueueBatch(ctx context.Context, req BatchRequest) (domain.Job
 			return domain.Job{}, &ActionError{Code: "invalid_request", Message: "缺少批量设置内容"}
 		}
 	}
-	e.batchMu.Lock()
-	defer e.batchMu.Unlock()
+	e.actionMu.Lock()
+	defer e.actionMu.Unlock()
 	if active, _ := e.store.HasActiveJob(ctx, domain.JobBatch, 0, 0, 0); active {
 		return domain.Job{}, &ActionError{Code: "batch_in_progress", Message: "已有一个批量任务正在执行，请等待完成"}
 	}
@@ -457,6 +516,13 @@ func (e *Engine) runBatchJob(ctx context.Context, job domain.Job) (string, error
 			go func(i int, inst domain.Instance) {
 				defer wg.Done()
 				defer func() { <-sem }()
+				if active, checkErr := e.store.HasActiveJob(ctx, domain.JobInstanceAction, 0, 0, inst.ID); checkErr != nil {
+					results[i] = BatchItemResult{InstanceID: inst.ID, Name: inst.Name, Status: "failed", Message: "无法检查实例任务状态"}
+					return
+				} else if active {
+					results[i] = BatchItemResult{InstanceID: inst.ID, Name: inst.Name, Status: "skipped", Message: "实例有其它动作正在执行，已跳过"}
+					return
+				}
 				p := actionPayload{InstanceID: inst.ID, Action: req.Action, Source: domain.SourceManual}
 				msg, skipped, err := e.executeInstanceAction(ctx, p)
 				switch {
@@ -493,10 +559,21 @@ func (e *Engine) runBatchJob(ctx context.Context, job domain.Job) (string, error
 				if err == nil {
 					err = e.store.UpdateInstance(ctx, fresh)
 				}
+				if err == nil && req.Settings != nil && req.Settings.KeepAliveEnabled != nil && !*req.Settings.KeepAliveEnabled {
+					_ = e.store.UpdateKeepAliveState(ctx, fresh.ID, 0, nil)
+				}
 			}
 			unlock()
 			if err != nil {
-				results[i] = BatchItemResult{InstanceID: inst.ID, Name: inst.Name, Status: "failed", Message: err.Error()}
+				if errors.Is(err, errBatchGuardNotEligible) {
+					results[i] = BatchItemResult{InstanceID: inst.ID, Name: inst.Name, Status: "skipped", Message: err.Error()}
+					continue
+				}
+				msg := err.Error()
+				if errors.Is(err, store.ErrNotFound) {
+					msg = "实例不存在"
+				}
+				results[i] = BatchItemResult{InstanceID: inst.ID, Name: inst.Name, Status: "failed", Message: msg}
 				continue
 			}
 			results[i] = BatchItemResult{InstanceID: inst.ID, Name: inst.Name, Status: "completed", Message: "设置已更新"}
@@ -523,11 +600,13 @@ func sanitizeBatchError(err error) string {
 		return ""
 	}
 	msg := err.Error()
-	if len(msg) > 240 {
-		msg = msg[:240]
+	if runes := []rune(msg); len(runes) > 240 {
+		msg = string(runes[:240]) + "…"
 	}
 	return msg
 }
+
+var errBatchGuardNotEligible = errors.New("该实例不适用 CDT 计费，不能开启熔断自动关机")
 
 func applyBatchSettings(inst *domain.Instance, rt domain.InstanceRuntime, patch *BatchSettings) error {
 	if patch == nil {
@@ -542,7 +621,7 @@ func applyBatchSettings(inst *domain.Instance, rt domain.InstanceRuntime, patch 
 	}
 	if patch.GuardAutoStop != nil {
 		if *patch.GuardAutoStop && !rt.CDTEligible {
-			return errors.New("该实例不适用 CDT 计费，不能开启熔断自动关机")
+			return errBatchGuardNotEligible
 		}
 		inst.GuardAutoStop = *patch.GuardAutoStop
 	}

@@ -526,6 +526,33 @@ func TestBatchStopAndUpdateSettings(t *testing.T) {
 	}
 }
 
+func TestBatchUpdateSettingsSkipsIneligibleGuardAutoStop(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	rt := te.runtime(t, te.instance.ID)
+	rt.CDTEligible = false
+	if err := te.st.SaveInstanceRuntime(ctx, rt); err != nil {
+		t.Fatalf("save runtime: %v", err)
+	}
+	guard := true
+	job, err := te.eng.EnqueueBatch(ctx, BatchRequest{Action: "update_settings", InstanceIDs: []int64{te.instance.ID}, Settings: &BatchSettings{GuardAutoStop: &guard}})
+	if err != nil {
+		t.Fatalf("enqueue batch: %v", err)
+	}
+	te.drain(t)
+	got, _ := te.st.GetJob(ctx, job.ID)
+	if got.Status != domain.JobCompleted {
+		t.Fatalf("batch job should complete, got %s: %s", got.Status, got.Error)
+	}
+	var result BatchResult
+	if err := json.Unmarshal([]byte(got.Result), &result); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	if result.Summary.Skipped != 1 || result.Summary.Failed != 0 || len(result.Items) != 1 || result.Items[0].Status != "skipped" {
+		t.Fatalf("ineligible guard auto-stop must be skipped, got %#v", result)
+	}
+}
+
 func TestScheduledStartStopAndKeepaliveHappyPaths(t *testing.T) {
 	te := setupEnv(t, domain.PanelSingle)
 	ctx := context.Background()
@@ -682,6 +709,42 @@ func TestHistoryUsesHourlyRollupForMonth(t *testing.T) {
 	}
 }
 
+func TestEvaluateGuardResolvesLatchWhenConfigChangedMidCycle(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	// The monitor cycle still carries the old thresholds (stop 18GB), but the
+	// pool was updated meanwhile to safe thresholds (stop 90GB).
+	updated := te.pool
+	updated.QuotaGB, updated.WarningGB, updated.StopGB = 100, 80, 90
+	if err := te.st.UpdatePool(ctx, updated); err != nil {
+		t.Fatalf("update pool: %v", err)
+	}
+	settings, err := te.st.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("settings: %v", err)
+	}
+	rt := domain.PoolRuntime{PoolID: te.pool.ID, BillingMonth: "2026-12", UsedGB: 19.2, Percentage: 96}
+	instances := []domain.Instance{te.instance}
+	statuses := map[int64]string{te.instance.ID: domain.StatusRunning}
+	te.eng.evaluateGuard(ctx, &settings, te.pool, rt, instances, statuses, te.now, settings.GuardIntervalSec)
+	latch, ok, err := te.st.GetLatch(ctx, te.pool.ID, "2026-12")
+	if err != nil {
+		t.Fatalf("get latch: %v", err)
+	}
+	if ok && latch.State != domain.LatchResolved {
+		t.Fatalf("latch armed from stale thresholds must be resolved immediately, got %#v", latch)
+	}
+	events, _ := te.st.ListEvents(ctx, 20)
+	for _, ev := range events {
+		if ev.Type == "guard_triggered" {
+			t.Fatalf("stale-threshold latch must not emit guard_triggered: %#v", ev)
+		}
+	}
+	if active, _ := te.st.ListActiveJobs(ctx, domain.JobInstanceAction); len(active) != 0 {
+		t.Fatalf("stale-threshold latch must not enqueue stops: %#v", active)
+	}
+}
+
 func TestGuardModeOffDoesNotEmitWarning(t *testing.T) {
 	te := setupEnv(t, domain.PanelSingle)
 	ctx := context.Background()
@@ -740,6 +803,220 @@ func TestBatchStopFailurePreservesManualHold(t *testing.T) {
 	got, _ := te.st.GetJob(ctx, job.ID)
 	if got.Status != domain.JobCompleted {
 		t.Fatalf("batch job should complete with failed item, got %#v", got)
+	}
+}
+
+func TestEnqueueInstanceActionRejectsConflictingPendingAction(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	first, err := te.eng.EnqueueInstanceAction(ctx, te.instance.ID, domain.ActionStop, false)
+	if err != nil {
+		t.Fatalf("enqueue stop: %v", err)
+	}
+	again, err := te.eng.EnqueueInstanceAction(ctx, te.instance.ID, domain.ActionStop, false)
+	if err != nil || again.ID != first.ID {
+		t.Fatalf("same action should reuse active job: %#v err=%v", again, err)
+	}
+	_, err = te.eng.EnqueueInstanceAction(ctx, te.instance.ID, domain.ActionStart, false)
+	var aerr *ActionError
+	if !errors.As(err, &aerr) || aerr.Code != "instance_action_pending" {
+		t.Fatalf("expected instance_action_pending for conflicting action, got %v", err)
+	}
+}
+
+func TestConcurrentManualActionsEnqueueSingleJob(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	const workers = 8
+	start := make(chan struct{})
+	ids := make([]string, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			<-start
+			job, err := te.eng.EnqueueInstanceAction(ctx, te.instance.ID, domain.ActionStop, false)
+			ids[index], errs[index] = job.ID, err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	first := ""
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d: %v", i, errs[i])
+		}
+		if first == "" {
+			first = ids[i]
+		}
+		if ids[i] != first {
+			t.Fatalf("concurrent identical requests must reuse one job, got %q and %q", ids[i], first)
+		}
+	}
+	active, err := te.st.ListActiveJobs(ctx, domain.JobInstanceAction)
+	if err != nil {
+		t.Fatalf("list active jobs: %v", err)
+	}
+	if len(active) != 1 {
+		t.Fatalf("expected exactly 1 queued action job, got %d: %#v", len(active), active)
+	}
+}
+
+func TestEnqueueInstanceActionDoesNotReuseAutomaticJob(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	payload, _ := json.Marshal(actionPayload{InstanceID: te.instance.ID, Action: domain.ActionStop, Source: domain.SourceGuard})
+	if _, _, err := te.st.EnqueueJob(ctx, domain.Job{
+		Type: domain.JobInstanceAction, PoolID: te.pool.ID, InstanceID: te.instance.ID, Payload: string(payload),
+	}); err != nil {
+		t.Fatalf("seed guard job: %v", err)
+	}
+	// A manual stop must not be merged into a pending guard stop: the manual
+	// hold side effect would be lost.
+	_, err := te.eng.EnqueueInstanceAction(ctx, te.instance.ID, domain.ActionStop, false)
+	var aerr *ActionError
+	if !errors.As(err, &aerr) || aerr.Code != "instance_action_pending" {
+		t.Fatalf("expected instance_action_pending instead of reusing guard job, got %v", err)
+	}
+}
+
+func TestEnqueuePoolRefreshDoesNotReuseCompletedJob(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	first, err := te.eng.EnqueuePoolRefresh(ctx, te.pool.ID)
+	if err != nil {
+		t.Fatalf("enqueue refresh: %v", err)
+	}
+	second, err := te.eng.EnqueuePoolRefresh(ctx, te.pool.ID)
+	if err != nil || second.ID != first.ID {
+		t.Fatalf("active refresh should be reused: %#v err=%v", second, err)
+	}
+	te.drain(t)
+	got, _ := te.st.GetJob(ctx, first.ID)
+	if got.Status != domain.JobCompleted {
+		t.Fatalf("refresh job status = %s: %s", got.Status, got.Error)
+	}
+	third, err := te.eng.EnqueuePoolRefresh(ctx, te.pool.ID)
+	if err != nil {
+		t.Fatalf("third refresh: %v", err)
+	}
+	if third.ID == first.ID || third.Status != domain.JobQueued {
+		t.Fatalf("manual refresh after completion must enqueue a fresh job, got %#v (first=%s)", third, first.ID)
+	}
+}
+
+func TestManualHoldBlocksScheduledStart(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	inst := te.instance
+	inst.ScheduleEnabled = true
+	inst.ScheduleMode = domain.ScheduleSimple
+	inst.StartTime = "08:00"
+	inst.StopTime = "23:30"
+	if err := te.st.UpdateInstance(ctx, inst); err != nil {
+		t.Fatalf("update instance: %v", err)
+	}
+	if err := te.st.SetManualHold(ctx, inst.ID, true, &te.now); err != nil {
+		t.Fatalf("set manual hold: %v", err)
+	}
+	rt := te.runtime(t, inst.ID)
+	rt.Status = domain.StatusStopped
+	_ = te.st.SaveInstanceRuntime(ctx, rt)
+	te.fake.setStatus("i-test-1", domain.StatusStopped)
+
+	te.now = time.Date(2026, 12, 19, 8, 2, 0, 0, domain.BillingZone)
+	te.eng.SetNow(func() time.Time { return te.now })
+	te.fake.mu.Lock()
+	te.fake.fetchedAt = te.now.Add(-time.Minute)
+	te.fake.mu.Unlock()
+	te.fake.setTraffic(domain.ScopeChina, 5)
+	_ = te.st.SavePoolSample(ctx, te.pool.ID, "2026-12", 5, 25, te.now.Add(-time.Minute), map[string]float64{"cn-hangzhou": 5}, "auto")
+	_ = te.st.MarkPoolAttempt(ctx, te.pool.ID, te.now)
+	if err := te.eng.Tick(ctx, te.now); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	te.drain(t)
+	if calls := te.fake.calls(); len(calls) != 0 {
+		t.Fatalf("scheduled start must not run while manual hold is set, calls=%#v", calls)
+	}
+
+	// A scheduled start job that was already queued before the hold still gets skipped.
+	payload, _ := json.Marshal(actionPayload{InstanceID: inst.ID, Action: domain.ActionStart, Source: domain.SourceSchedule})
+	if _, _, err := te.eng.enqueue(ctx, domain.Job{Type: domain.JobInstanceAction, PoolID: te.pool.ID, InstanceID: inst.ID, Payload: string(payload)}); err != nil {
+		t.Fatalf("enqueue queued start: %v", err)
+	}
+	te.drain(t)
+	if calls := te.fake.calls(); len(calls) != 0 {
+		t.Fatalf("already queued auto start must be skipped under manual hold, calls=%#v", calls)
+	}
+}
+
+func TestManualStartClearsGuardStoppedMonth(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	if err := te.st.SetGuardStoppedMonth(ctx, te.instance.ID, "2026-12"); err != nil {
+		t.Fatalf("set guard month: %v", err)
+	}
+	if err := te.st.SetManualHold(ctx, te.instance.ID, true, &te.now); err != nil {
+		t.Fatalf("set manual hold: %v", err)
+	}
+	rt := te.runtime(t, te.instance.ID)
+	rt.Status = domain.StatusStopped
+	_ = te.st.SaveInstanceRuntime(ctx, rt)
+	te.fake.setStatus("i-test-1", domain.StatusStopped)
+	_ = te.st.SavePoolSample(ctx, te.pool.ID, "2026-12", 5, 25, te.now.Add(-time.Minute), map[string]float64{"cn-hangzhou": 5}, "auto")
+	if _, err := te.eng.EnqueueInstanceAction(ctx, te.instance.ID, domain.ActionStart, false); err != nil {
+		t.Fatalf("enqueue start: %v", err)
+	}
+	te.drain(t)
+	inst, _ := te.st.GetInstance(ctx, te.instance.ID)
+	if inst.ManualHold || inst.GuardStoppedMonth != "" {
+		t.Fatalf("manual start must clear manual hold and guard-stopped month, got %#v", inst)
+	}
+	if calls := te.fake.calls(); len(calls) != 1 || calls[0] != "start:i-test-1" {
+		t.Fatalf("unexpected calls: %#v", calls)
+	}
+}
+
+func TestManualActionRejectedWhileBatchQueued(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	if _, err := te.eng.EnqueueBatch(ctx, BatchRequest{Action: domain.ActionStop, InstanceIDs: []int64{te.instance.ID}, Confirm: true}); err != nil {
+		t.Fatalf("enqueue batch: %v", err)
+	}
+	_, err := te.eng.EnqueueInstanceAction(ctx, te.instance.ID, domain.ActionStart, false)
+	var aerr *ActionError
+	if !errors.As(err, &aerr) || aerr.Code != "instance_action_pending" {
+		t.Fatalf("expected instance_action_pending while batch covers instance, got %v", err)
+	}
+}
+
+func TestBatchSkipsInstanceWithActiveSingleAction(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	payload, _ := json.Marshal(actionPayload{InstanceID: te.instance.ID, Action: domain.ActionStart, Source: domain.SourceManual})
+	if _, _, err := te.st.EnqueueJob(ctx, domain.Job{Type: domain.JobInstanceAction, PoolID: te.pool.ID, InstanceID: te.instance.ID, Payload: string(payload)}); err != nil {
+		t.Fatalf("seed active action: %v", err)
+	}
+	batch, err := te.eng.EnqueueBatch(ctx, BatchRequest{Action: domain.ActionStop, InstanceIDs: []int64{te.instance.ID}, Confirm: true})
+	if err != nil {
+		t.Fatalf("enqueue batch: %v", err)
+	}
+	result, err := te.eng.runBatchJob(ctx, batch)
+	if err != nil {
+		t.Fatalf("run batch: %v", err)
+	}
+	var parsed BatchResult
+	if err := json.Unmarshal([]byte(result), &parsed); err != nil {
+		t.Fatalf("parse batch result: %v", err)
+	}
+	if parsed.Summary.Skipped != 1 || parsed.Summary.Failed != 0 || len(parsed.Items) != 1 || parsed.Items[0].Status != "skipped" {
+		t.Fatalf("unexpected batch result: %#v", parsed)
+	}
+	if calls := te.fake.calls(); len(calls) != 0 {
+		t.Fatalf("batch must not act while a single-instance action is pending, calls=%#v", calls)
 	}
 }
 

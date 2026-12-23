@@ -126,7 +126,9 @@ export function InstanceSettingsModal({ open, instance, onClose, onSaved }: { op
     setName(instance.name)
     setPublicAlias(instance.public_alias || instance.name)
     setStopMode(instance.stop_mode)
-    setGuardAutoStop(instance.guard_auto_stop)
+    // An instance that became CDT-ineligible keeps its toggle disabled; never
+    // initialize it as checked or saving unrelated fields would be rejected.
+    setGuardAutoStop(instance.guard_auto_stop && instance.cdt_eligible)
     setKeepAlive(instance.keepalive_enabled)
     setScheduleEnabled(instance.schedule_enabled)
     setScheduleMode(instance.schedule_mode || 'simple')
@@ -332,7 +334,7 @@ export function BatchSettingsModal({ open, instanceIDs, onClose, onDone }: { ope
     setBusy(true)
     try {
       const job = await apiPost<import('../types').Job>('/api/v1/batches', { action: 'update_settings', instance_ids: instanceIDs, settings })
-      const done = await waitJob(job.id)
+      const done = await waitJob(job.id, undefined, 600000)
       if (done.status === 'failed') throw new Error(done.error || '批量设置失败')
       let summary = '批量设置已完成'
       try {
@@ -583,18 +585,30 @@ export function AddInstanceModal({ open, pool, existingCloudIDs, onClose, onAdde
     setError('')
     setBusy(true)
     const failed: string[] = []
+    const added: string[] = []
     for (const inst of list) {
       try {
         await apiPost(`/api/v1/pools/${pool.id}/instances`, {
           region_id: regionID, instance_id: inst.instance_id, name: inst.name || inst.instance_id, public_alias: inst.name || inst.instance_id,
           stop_mode: stopMode, guard_auto_stop: true, keepalive_enabled: false, schedule_enabled: false, schedule_mode: 'simple', start_time: '08:00', stop_time: '23:30',
         })
+        added.push(inst.instance_id)
       } catch (err) {
         failed.push(`${inst.name || inst.instance_id}: ${errorMessage(err)}`)
       }
     }
     setBusy(false)
     if (failed.length > 0) {
+      // Successfully bound instances become disabled in the list ("已在池中"),
+      // so drop them from the selection; otherwise they could never be
+      // deselected and every retry would fail on them.
+      if (added.length > 0) {
+        setSelected((current) => {
+          const next = { ...current }
+          for (const id of added) delete next[id]
+          return next
+        })
+      }
       setError('部分实例添加失败：' + failed.join('；'))
       onAdded()
       return
@@ -744,8 +758,8 @@ export function GuardResetModal({ open, pool, onClose, onDone }: { open: boolean
     setBusy(true)
     setError('')
     try {
-      await apiPost(`/api/v1/pools/${pool.id}/guard/reset`, { override_month: override })
-      toast(override ? '已选择本月临时放行' : '熔断锁存已解除', 'success')
+      const res = await apiPost<{ success?: boolean; state?: string }>(`/api/v1/pools/${pool.id}/guard/reset`, { override_month: override })
+      toast(res?.state === 'overridden' ? '已选择本月临时放行' : '熔断锁存已解除', 'success')
       onDone()
       onClose()
     } catch (err) {

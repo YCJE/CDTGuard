@@ -12,6 +12,9 @@ import (
 var fiveFieldParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 
 func Parse(expression string) (cron.Schedule, error) {
+	if len(expression) > 256 {
+		return nil, errors.New("cron expression is too long")
+	}
 	// robfig/cron v3.0.1 slices at the first space when parsing a timezone.
 	// Reject a bare prefix before it can panic in the monitor worker.
 	if (strings.HasPrefix(expression, "TZ=") || strings.HasPrefix(expression, "CRON_TZ=")) && !strings.Contains(expression, " ") {

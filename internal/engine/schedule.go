@@ -31,19 +31,23 @@ func ValidateClockTime(value string) error {
 	return err
 }
 
-func clockDueWithin(now time.Time, hhmm string, window time.Duration) bool {
+// clockDueOccurrence returns today's or yesterday's occurrence of hhmm when it
+// falls inside the compensation window ending at now. Returning the actual
+// occurrence (instead of just a boolean) lets callers key the event to the
+// correct day even when a late tick runs after midnight.
+func clockDueOccurrence(now time.Time, hhmm string, window time.Duration) (time.Time, bool) {
 	hour, minute, err := parseClockTime(hhmm)
 	if err != nil {
-		return false
+		return time.Time{}, false
 	}
 	today := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
 	for _, target := range []time.Time{today, today.AddDate(0, 0, -1)} {
 		delta := now.Sub(target)
 		if delta >= 0 && delta <= window {
-			return true
+			return target, true
 		}
 	}
-	return false
+	return time.Time{}, false
 }
 
 func isOvernight(start, stop string) bool {
@@ -55,14 +59,18 @@ func isOvernight(start, stop string) bool {
 	return sh*60+sm > eh*60+em
 }
 
-// simpleCycleDate identifies the date on which an overnight schedule window began.
-func simpleCycleDate(now time.Time, start, stop string) string {
+// simpleCycleDate identifies the date on which a schedule occurrence belongs.
+// For an overnight window the early-morning stop still belongs to the cycle
+// that began the previous day. The date is derived from the occurrence itself
+// rather than the current time so a compensation-window stop caught at 00:02
+// does not claim the following day's stop event key.
+func simpleCycleDate(occurrence time.Time, start, stop string) string {
 	if isOvernight(start, stop) {
-		if sh, sm, err := parseClockTime(start); err == nil && now.Hour()*60+now.Minute() < sh*60+sm {
-			return now.AddDate(0, 0, -1).Format("2006-01-02")
+		if sh, sm, err := parseClockTime(start); err == nil && occurrence.Hour()*60+occurrence.Minute() < sh*60+sm {
+			return occurrence.AddDate(0, 0, -1).Format("2006-01-02")
 		}
 	}
-	return now.Format("2006-01-02")
+	return occurrence.Format("2006-01-02")
 }
 
 func inSimpleRunningWindow(now time.Time, start, stop string) bool {
@@ -141,17 +149,21 @@ func dueScheduledAction(inst domain.Instance, now time.Time, loc *time.Location)
 		}
 		return ScheduledAction{}, false
 	}
-	if inst.StopTime != "" && clockDueWithin(local, inst.StopTime, scheduleCompensationWindow) {
-		return ScheduledAction{
-			Action:   domain.ActionStop,
-			EventKey: fmt.Sprintf("schedule:%d:%s:stop", inst.ID, simpleCycleDate(local, inst.StartTime, inst.StopTime)),
-		}, true
+	if inst.StopTime != "" {
+		if occurrence, due := clockDueOccurrence(local, inst.StopTime, scheduleCompensationWindow); due {
+			return ScheduledAction{
+				Action:   domain.ActionStop,
+				EventKey: fmt.Sprintf("schedule:%d:%s:stop", inst.ID, simpleCycleDate(occurrence, inst.StartTime, inst.StopTime)),
+			}, true
+		}
 	}
-	if inst.StartTime != "" && clockDueWithin(local, inst.StartTime, scheduleCompensationWindow) {
-		return ScheduledAction{
-			Action:   domain.ActionStart,
-			EventKey: fmt.Sprintf("schedule:%d:%s:start", inst.ID, simpleCycleDate(local, inst.StartTime, inst.StopTime)),
-		}, true
+	if inst.StartTime != "" {
+		if occurrence, due := clockDueOccurrence(local, inst.StartTime, scheduleCompensationWindow); due {
+			return ScheduledAction{
+				Action:   domain.ActionStart,
+				EventKey: fmt.Sprintf("schedule:%d:%s:start", inst.ID, simpleCycleDate(occurrence, inst.StartTime, inst.StopTime)),
+			}, true
+		}
 	}
 	return ScheduledAction{}, false
 }

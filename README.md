@@ -44,7 +44,7 @@
 - **IP 按需查看**：公网 IPv4/IPv6 只通过管理员独立接口读取，不入概览接口，并写入审计日志。
 - **通知**：SMTP / Telegram Bot / 通用 Webhook（支持 HMAC-SHA256 签名），事件异步 Outbox 重试。
 - **安全**：一次性初始化令牌、Argon2id 管理员密码、会话 Cookie + CSRF、可信代理配置、AK 与通知密钥 AES-GCM 加密、审计日志、严格 CSP。
-- **轻量部署**：无 Docker / Nginx / Node / Redis / MySQL 运行时依赖；默认只监听 `127.0.0.1:43210`，通过反向代理提供 HTTPS。
+- **轻量部署**：二进制本身无 Docker / Nginx / Node / Redis / MySQL 运行时依赖；本地模式默认只监听 `127.0.0.1:43210` 或按需开放，域名模式可自动安装 Nginx/Certbot 提供 HTTPS。
 - **流畅体验**：GET 不触发云 API；条件请求 ETag / 304；响应 gzip；首屏 JS 约 62 KB gzip、CSS 约 12 KB gzip；设置、账单、事件、实例详情按路由懒加载；暗/亮主题与移动端适配。
 
 ## 重要前提：CDT 流量是账号共享池
@@ -64,38 +64,59 @@
 
 支持 Linux + systemd、`amd64` / `arm64`。发布页：[Releases](https://github.com/YCJE/CDTGuard/releases)。
 
-### 一键安装（单机模式）
+### 交互式安装（推荐）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- --mode single
+curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash
 ```
 
-### 一键安装（多机模式）
+安装时会依次询问（直接回车使用默认值）：
+
+1. **面板模式**：单机（1 个 ECS）或多机（多个流量池/实例）；
+2. **访问方式**：
+   - **域名 + 自动 HTTPS**：输入域名和可选的 Let's Encrypt 通知邮箱，脚本会自动安装 Nginx 与 Certbot（支持 apt/dnf/yum/apk/zypper），配置 Nginx 反向代理、通过 webroot 申请并自动续期证书，并将面板后端限制为 `127.0.0.1` 只允许本机 Nginx 访问；
+   - **本地 / 服务器 IP 直接访问**：无需域名，默认监听 `0.0.0.0:43210`（可改为 `127.0.0.1:43210` 仅通过 SSH 隧道访问），使用 HTTP 明文访问；
+   - 若系统启用了 ufw/firewalld，脚本会自动放行所需端口（域名模式为 80/443；本地非回环监听为面板端口）。
+
+### 非交互式安装 / 自动化示例
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- --mode multi
+# 域名 + 自动 Nginx + Let's Encrypt
+curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- \
+  --non-interactive --mode single --access domain --domain panel.example.com --email you@example.com
+
+# 本地 SSH 隧道访问（默认 127.0.0.1:43210）
+curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- \
+  --non-interactive --mode single --access local --listen 127.0.0.1:43210
+
+# 直接 IP 访问（HTTP）
+curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- \
+  --non-interactive --mode multi --listen 0.0.0.0:43210
 ```
 
 安装脚本会：
 
 1. 识别架构并下载最新 Release 安装包与 `checksums.txt`，校验 SHA-256 后才解包。
-2. 创建系统用户/组 `cdt-guard` 与目录：
+2. 创建系统用户/组 `cdt-guard`、目录以及加固后的 systemd 服务：
    - 二进制：`/opt/cdt-guard/bin/cdt-guard`
+   - 管理菜单：`/opt/cdt-guard/bin/cdt-guard-menu`
+   - 安装脚本副本：`/opt/cdt-guard/install.sh`
    - 数据：`/var/lib/cdt-guard/`（`data.sqlite`、`master.key`、`setup.token`）
    - 配置：`/etc/cdt-guard/config.toml`
    - 服务：`/etc/systemd/system/cdt-guard.service`
-3. 写入默认仅监听 `127.0.0.1:43210` 的配置，并安装加固后的 systemd 服务。
-4. 创建以服务用户身份运行的包装命令：
+3. 安装包装命令：
+   - `sudo cdt-guard`：打开交互式管理菜单；`cdt-guard status|reconfigure|upgrade|uninstall` 也可直接使用
    - `sudo cdt-guard-passwd`：本机重置管理员密码
    - `sudo cdt-guard-setup-token --rotate`：重新生成一次性初始化令牌（仅未初始化时有效）
-5. 启动服务、执行健康检查，并打印一次性初始化令牌、SSH 隧道示例与常用命令。
+4. 启动服务并执行健康检查；域名模式会自动安装并配置 Nginx + Certbot、申请证书并安装续期重载钩子。
+5. 打印一次性初始化令牌、访问地址与常用管理命令。
 
-> 安装脚本不会自动修改防火墙，也不会自动安装或修改 Nginx / Caddy。
+> 域名模式配置失败（例如 DNS 未解析、80 端口不可达导致证书申请失败）时，面板会保持在本机 `127.0.0.1` 上运行并给出错误提示；修复 DNS/防火墙后执行 `sudo cdt-guard reconfigure` 即可重试，无需重装。
 
 ### 安装选项
 
 ```bash
-sudo bash install.sh --help
+curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- --help
 ```
 
 常用参数：
@@ -103,19 +124,56 @@ sudo bash install.sh --help
 | 参数 | 说明 |
 | --- | --- |
 | `--mode single\|multi` | 首次初始化时的默认模式，之后可在设置中切换 |
-| `--listen ADDR` | 全新安装的监听地址，默认 `127.0.0.1:43210` |
-| `--trusted-proxy CIDR` | 信任来自该代理 CIDR 的 `X-Forwarded-For` / `X-Forwarded-Proto`，可重复指定 |
+| `--access local\|domain` | 访问方式：本地/直接 IP（HTTP）或域名自动 HTTPS（Nginx + Let's Encrypt） |
+| `--domain DOMAIN` | 绑定域名（隐含 `--access domain`，会自动转为小写并校验格式） |
+| `--email EMAIL` | Let's Encrypt 通知邮箱（可留空） |
+| `--listen ADDR` | 监听地址。本地模式默认 `127.0.0.1:43210`（交互式默认 `0.0.0.0:43210`）；域名模式后端强制为 `127.0.0.1:<端口>` |
+| `--trusted-proxy CIDR` | 信任来自该代理 CIDR 的 `X-Forwarded-For` / `X-Forwarded-Proto`，可重复指定；域名模式会自动加入 `127.0.0.1/32` 与 `::1/128` |
+| `--non-interactive` | 不询问交互问题（无 TTY 时也会自动非交互），使用默认值/参数 |
 | `--version X.Y.Z` | 安装/升级到指定版本，默认 `latest` |
 | `--from-file PATH\|URL` | 从本地或远端安装包安装（需校验 `--sha256` 或同目录 `checksums.txt`） |
 | `--sha256 HEX` | `--from-file` 的预期 SHA-256 |
-| `--uninstall` | 停止并移除服务与二进制，保留数据与配置 |
-| `--purge` | 与 `--uninstall` 一起使用，同时删除数据与配置 |
+| `--reconfigure-access` | 仅修改访问方式（域名 HTTPS / 本地 IP），不重新下载或替换程序 |
+| `--uninstall` | 停止并移除服务、程序、包装命令与 Nginx 站点，保留数据、配置与证书 |
+| `--purge` | 与 `--uninstall` 一起使用：同时删除数据、配置、备份、证书、系统用户与组 |
 
-可用环境变量：`CDT_GUARD_REPO`（默认 `YCJE/CDTGuard`）、`CDT_GUARD_VERSION`、`CDT_GUARD_DOWNLOAD_BASE`、`CDT_GUARD_ALLOW_UNVERIFIED`（仅本地 `--from-file` 调试用，不推荐）。
+可用环境变量：`CDT_GUARD_REPO`（默认 `YCJE/CDTGuard`）、`CDT_GUARD_VERSION`、`CDT_GUARD_DOWNLOAD_BASE`、`CDT_GUARD_DOMAIN`、`CDT_GUARD_EMAIL`、`CDT_GUARD_ALLOW_UNVERIFIED`（仅本地 `--from-file` 调试用，不推荐）。
+
+## 安装后管理（cdt-guard 菜单）
+
+安装完成后在任意终端输入：
+
+```bash
+sudo cdt-guard
+```
+
+即可打开类似 x-ui 的管理菜单，支持：
+
+1. 查看状态、访问地址、版本与一次性初始化令牌
+2. 启动 / 停止 / 重启面板服务
+3. 查看最近日志
+4. 修改访问方式（域名 HTTPS / 本地 IP，自动重配 Nginx/证书）
+5. 升级面板（可选指定版本，自动备份并回滚失败）
+6. 重置管理员密码、重新生成初始化令牌
+7. 卸载面板（可选择保留数据或彻底删除数据/配置/备份/证书）
+
+也可以直接使用子命令：
+
+```bash
+sudo cdt-guard status          # 查看状态与访问地址
+sudo cdt-guard reconfigure     # 修改域名 HTTPS / 本地访问
+sudo cdt-guard upgrade         # 升级到最新版；也可 cdt-guard upgrade 1.2.3
+sudo cdt-guard uninstall       # 卸载（保留数据与配置）
+sudo cdt-guard uninstall --purge  # 彻底卸载（含数据、配置、备份、证书）
+```
+
+`cdt-guard serve`、`cdt-guard admin reset-password`、`cdt-guard setup-token` 等底层命令仍可通过包装命令调用（`admin`/`setup-token` 会自动以 `cdt-guard` 服务用户身份运行以保持数据文件属主正确）。
 
 ## 反向代理与 HTTPS
 
-面板默认只监听回环地址，推荐通过同机 Caddy 或 Nginx 提供 HTTPS。
+### 自动配置（推荐）
+
+安装或 `sudo cdt-guard reconfigure` 选择“域名 + 自动 HTTPS”即可自动完成 Nginx、Certbot、续期重载钩子、可信代理与防火墙配置。
 
 ### 临时通过 SSH 隧道访问（无需配置域名）
 
@@ -125,22 +183,9 @@ ssh -N -L 43210:127.0.0.1:43210 <user>@<server>
 
 然后在浏览器打开 `http://127.0.0.1:43210`。
 
-### Caddy 示例
+### 手动配置 Caddy / Nginx
 
-```caddyfile
-panel.example.com {
-    encode zstd gzip
-    reverse_proxy 127.0.0.1:43210
-}
-```
-
-### Nginx 示例
-
-仓库提供 [packaging/nginx.conf.example](packaging/nginx.conf.example) 与 [packaging/Caddyfile.example](packaging/Caddyfile.example)。Nginx 需要正确传递 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto`。
-
-### 可信代理配置
-
-反向代理在另一容器或另一台主机时，必须在 `/etc/cdt-guard/config.toml` 中把实际代理来源地址加入 `trusted_proxies`，然后重启服务：
+仓库提供 [packaging/nginx.conf.example](packaging/nginx.conf.example) 与 [packaging/Caddyfile.example](packaging/Caddyfile.example)。手动配置 Nginx 时需要正确传递 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto`，并在 `/etc/cdt-guard/config.toml` 中把实际代理来源地址加入 `trusted_proxies`，然后重启服务：
 
 ```toml
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
@@ -152,7 +197,7 @@ trusted_proxies = ["127.0.0.1/32", "::1/128"]
 
 1. 按上方方式访问面板。首次访问进入初始化向导。
 2. 输入安装脚本输出的一次性 setup token（也保存在 `/var/lib/cdt-guard/setup.token`，权限 `0600`，属主 `cdt-guard`）。
-3. 设置管理员密码（至少 10 个字符）并选择单机/多机模式（会预选 `--mode` 指定的模式）。
+3. 设置管理员密码（10～256 个字符）并选择单机/多机模式（会预选 `--mode` 指定的模式）。
 4. 登录后点击“添加云账号”：
    - 填写账号显示名、站点（中国站/国际站）、AccessKey ID / Secret、地域；
    - 点击“发现该地域的 ECS”，选择适用 CDT 的实例（不适用实例会在列表中标明原因）；
@@ -319,7 +364,8 @@ sudo cdt-guard-setup-token --rotate
 ### 手动操作
 
 - **关机**：调用 `StopInstance`，设置 `manual_hold=true`；自动计划与保活不会拉起该实例，直到手动开机。已停止实例再次手动关机会直接进入人工停机状态。
-- **开机**：清理 `manual_hold`。熔断锁存期间需先解除熔断或选择本月放行；数据过期时需二次确认。
+- **开机**：清理 `manual_hold` 与 `guard_stopped_month`（手动开机后次月自动恢复不再针对该实例）。熔断锁存期间需先解除熔断或选择本月放行；数据过期时需二次确认。
+- 同一实例已有排队/执行中的动作或批量启停任务包含该实例时，新的单实例动作返回 `instance_action_pending`（409），避免开/关机指令乱序；批量任务遇到有单实例动作正在进行的实例会跳过并说明原因。
 - **暂停保护**：暂停该流量池后续阈值评估；已有熔断锁存仍然生效。
 - **批量操作**：
   - 刷新：按涉及的流量池逐池刷新，返回逐项结果；
@@ -357,7 +403,7 @@ sudo cdt-guard-setup-token --rotate
 
 | 渠道 | 说明 |
 | --- | --- |
-| 邮件 SMTP | 支持 SSL/TLS（常用 465）或 STARTTLS；填写服务器、端口、用户名、密码/授权码、收件人 |
+| 邮件 SMTP | 支持 SSL/TLS（常用 465）、STARTTLS（常用 587）或可选不加密（`none`，无密码中继）；填写服务器、端口、用户名、密码/授权码、收件人 |
 | Telegram Bot | 填写 Bot Token、Chat ID；可自定义 API 地址与 `http://` / `socks5://` 代理 |
 | 通用 Webhook | JSON POST；可配置 HMAC-SHA256 签名密钥 |
 
@@ -420,16 +466,18 @@ trusted_proxies = []
 
 ### 升级
 
-重新执行安装脚本即可升级到最新 Release：
+推荐使用管理菜单或子命令升级（会自动保留现有配置、访问方式、Nginx 站点与数据）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- --mode single
+sudo cdt-guard upgrade
+# 或指定版本
+sudo cdt-guard upgrade 1.2.3
 ```
 
-或指定版本：
+也可以重新执行安装脚本：
 
 ```bash
-sudo bash install.sh --version 1.0.1
+curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash
 ```
 
 升级流程：
@@ -437,21 +485,31 @@ sudo bash install.sh --version 1.0.1
 1. 校验新安装包 SHA-256；
 2. 停止现有服务；
 3. 将 `/var/lib/cdt-guard` 与 `/etc/cdt-guard` 打包备份到 `/var/backups/cdt-guard/pre-upgrade-<时间>.tar.gz`（`0600`）；
-4. 保留现有配置文件与数据，原子替换二进制；
+4. 保留现有配置文件、数据与访问方式，原子替换二进制并更新管理菜单/包装命令；
 5. 启动服务并做健康检查；失败时自动回滚到旧二进制并输出最近日志。
 
 ### 卸载
 
-```bash
-sudo bash install.sh --uninstall
-```
-
-- 默认停止并移除服务、二进制与包装命令，**保留** `/var/lib/cdt-guard` 与 `/etc/cdt-guard`。
-- 同时删除数据与配置：
+支持三种方式（任选其一）：
 
 ```bash
-sudo bash install.sh --uninstall --purge
+# 1) 管理菜单
+sudo cdt-guard
+# 选择“10) 卸载面板”
+
+# 2) 直接子命令
+sudo cdt-guard uninstall            # 保留数据与配置
+sudo cdt-guard uninstall --purge    # 彻底卸载
+
+# 3) 无需本地安装脚本，直接通过在线脚本卸载
+curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/YCJE/CDTGuard/main/scripts/install.sh | sudo bash -s -- --uninstall --purge
 ```
+
+卸载行为：
+
+- 默认停止并移除服务、二进制、管理菜单、包装命令、Nginx 站点配置（仅移除本安装脚本管理的配置）与续期钩子，**保留** `/var/lib/cdt-guard`、`/etc/cdt-guard` 与证书；同时清理 `/etc/cdt-guard/domain` 标记，避免重装后显示过期的 HTTPS 地址。
+- 加 `--purge` 会进一步删除 `/var/lib/cdt-guard`、`/etc/cdt-guard`、`/var/backups/cdt-guard`、ACME 验证目录、对应的 Let's Encrypt 证书（通过 `certbot delete`）以及 `cdt-guard` 系统用户/组。
 
 ## 本地开发与测试
 
@@ -561,13 +619,13 @@ git push origin v1.0.1
 | `POST /api/v1/batches` | 批量 `refresh` / `start` / `stop` / `update_settings` |
 | `GET /api/v1/jobs/{id}` | 查询任务状态、结果或失败原因 |
 | `GET /api/v1/billing`、`POST /api/v1/billing/refresh` | 查看/刷新费用账单 |
-| `GET /api/v1/events`、`GET /api/v1/audit-logs` | 事件时间线与审计日志 |
+| `GET /api/v1/events`、`GET /api/v1/audit-logs` | 事件时间线与审计日志（`events` 支持 `limit` 及可选 `pool_id` / `instance_id` 过滤） |
 | `GET /api/v1/settings`、`PUT /api/v1/settings` | 读取/更新常规、公开页、通知等设置 |
 | `POST /api/v1/notifications/test/{channel}` | 发送测试通知（Job） |
 | `POST /api/v1/schedules/preview` | Cron 未来 5 次执行时间预览 |
 | `POST /api/v1/system/mode` | 切换单机/多机模式 |
 
-常用错误码：`setup_token_invalid`、`invalid_credentials`、`rate_limited`、`login_locked`、`csrf_failed`、`guard_latched`、`data_stale_confirmation_required`、`instance_transitioning`、`already_running`、`single_mode_violation`、`mode_switch_conflict`、`cdt_not_eligible`、`confirm_required`、`batch_in_progress`、`still_over_threshold`、`last_pool`、`pool_exists`、`account_exists`。
+常用错误码：`setup_token_invalid`、`invalid_credentials`、`rate_limited`、`login_locked`、`csrf_failed`、`invalid_region`、`guard_latched`、`data_stale_confirmation_required`、`instance_transitioning`、`instance_action_pending`、`already_running`、`single_mode_violation`、`mode_switch_conflict`、`cdt_not_eligible`、`confirm_required`、`batch_in_progress`、`still_over_threshold`、`last_pool`、`pool_exists`、`account_exists`。
 
 ## 项目结构
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -257,5 +258,152 @@ func TestControlInstanceStopMode(t *testing.T) {
 	}
 	if gotAction != "StartInstance" || gotMode != "" {
 		t.Fatalf("expected StartInstance without mode, got %s %q", gotAction, gotMode)
+	}
+}
+
+func TestValidRegion(t *testing.T) {
+	valid := []string{"cn-hangzhou", "cn-hongkong", "ap-southeast-1", "us-east-1", "me-east-1", "cn-shanghai-finance-1"}
+	for _, region := range valid {
+		if !ValidRegion(region) {
+			t.Fatalf("expected %q to be valid", region)
+		}
+	}
+	invalid := []string{"", "a", "cn-", "CN-HANGZHOU", "cn-hangzhou.evil.com/x", "cn_hangzhou", "cn hangzhou", "https://evil", strings.Repeat("a", 33), "-cn"}
+	for _, region := range invalid {
+		if ValidRegion(region) {
+			t.Fatalf("expected %q to be rejected", region)
+		}
+	}
+}
+
+func TestInvalidRegionRejectedBeforeNetworkCall(t *testing.T) {
+	called := false
+	client := newTestClient(rtFunc(func(r *http.Request) (*http.Response, error) {
+		called = true
+		return jsonResponse(map[string]any{}), nil
+	}))
+	cred := Credentials{AccessKeyID: "AK", AccessKeySecret: "SK"}
+	for _, region := range []string{"cn-hangzhou.evil.com/x", "evil.com#", "cn hangzhou", "cn-"} {
+		if _, err := client.DiscoverInstances(context.Background(), cred, region); err == nil {
+			t.Fatalf("DiscoverInstances accepted invalid region %q", region)
+		}
+		if _, err := client.GetInstances(context.Background(), cred, region, []string{"i-1"}); err == nil {
+			t.Fatalf("GetInstances accepted invalid region %q", region)
+		}
+		if err := client.ControlInstance(context.Background(), cred, region, "i-1", "start", ""); err == nil {
+			t.Fatalf("ControlInstance accepted invalid region %q", region)
+		}
+	}
+	if called {
+		t.Fatal("invalid region must be rejected before any HTTP request is sent")
+	}
+	if err := client.ControlInstance(context.Background(), cred, "cn-hangzhou", "i 1", "start", ""); err == nil {
+		t.Fatal("ControlInstance must reject instance IDs with whitespace")
+	}
+}
+
+func TestPaginatedRequestsFailInsteadOfTruncating(t *testing.T) {
+	ctx := context.Background()
+	cred := Credentials{AccessKeyID: "AK", AccessKeySecret: "SK"}
+
+	describeCalls := 0
+	describeClient := newTestClient(rtFunc(func(r *http.Request) (*http.Response, error) {
+		describeCalls++
+		return jsonResponse(map[string]any{
+			"Instances": map[string]any{"Instance": []any{}},
+			"NextToken": "token-" + strconv.Itoa(describeCalls),
+		}), nil
+	}))
+	if _, err := describeClient.DiscoverInstances(ctx, cred, "cn-hangzhou"); err == nil || !strings.Contains(err.Error(), "pagination exceeded") {
+		t.Fatalf("expected pagination limit error, got %v", err)
+	}
+	if describeCalls != 50 {
+		t.Fatalf("expected 50 DescribeInstances calls, got %d", describeCalls)
+	}
+
+	billCalls := 0
+	billClient := newTestClient(rtFunc(func(r *http.Request) (*http.Response, error) {
+		billCalls++
+		return jsonResponse(map[string]any{"Data": map[string]any{
+			"Items":     []any{},
+			"NextToken": "bill-" + strconv.Itoa(billCalls),
+		}}), nil
+	}))
+	if _, err := billClient.GetInstanceBills(ctx, cred, "2026-12"); err == nil || !strings.Contains(err.Error(), "pagination exceeded") {
+		t.Fatalf("expected instance bill pagination limit error, got %v", err)
+	}
+	if billCalls != 100 {
+		t.Fatalf("expected 100 DescribeInstanceBill calls, got %d", billCalls)
+	}
+}
+
+func TestGetBalanceValidatesResponse(t *testing.T) {
+	ctx := context.Background()
+	cred := Credentials{AccessKeyID: "AK", AccessKeySecret: "SK"}
+	cases := []struct {
+		name    string
+		body    any
+		wantErr bool
+		want    float64
+	}{
+		{"missing data", map[string]any{"RequestId": "1"}, true, 0},
+		{"missing amount", map[string]any{"Data": map[string]any{"Currency": "CNY"}}, true, 0},
+		{"null amount", map[string]any{"Data": map[string]any{"AvailableAmount": nil}}, true, 0},
+		{"non numeric amount", map[string]any{"Data": map[string]any{"AvailableAmount": "not-a-number"}}, true, 0},
+		{"non finite amount", map[string]any{"Data": map[string]any{"AvailableAmount": "NaN"}}, true, 0},
+		{"valid string amount", map[string]any{"Data": map[string]any{"AvailableAmount": "12.34", "Currency": "CNY"}}, false, 12.34},
+		{"valid numeric amount", map[string]any{"Data": map[string]any{"AvailableAmount": float64(0), "Currency": "USD"}}, false, 0},
+	}
+	for _, tc := range cases {
+		client := newTestClient(rtFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResponse(tc.body), nil
+		}))
+		balance, err := client.GetBalance(ctx, cred)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("%s: expected error, got %#v", tc.name, balance)
+			}
+			continue
+		}
+		if err != nil || balance.Amount != tc.want {
+			t.Fatalf("%s: balance=%#v err=%v", tc.name, balance, err)
+		}
+	}
+}
+
+func TestGetTrafficRejectsInvalidScope(t *testing.T) {
+	client := newTestClient(rtFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatal("invalid scope must be rejected before any HTTP request")
+		return nil, nil
+	}))
+	if _, err := client.GetTraffic(context.Background(), Credentials{AccessKeyID: "AK", AccessKeySecret: "SK"}, "bogus"); err == nil {
+		t.Fatal("expected invalid scope error")
+	}
+}
+
+func TestTrafficCacheSeparatesSites(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	client := newTestClient(rtFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		one := float64(1024 * 1024 * 1024)
+		return jsonResponse(map[string]any{"TrafficDetails": []any{
+			map[string]any{"BusinessRegionId": "cn-hangzhou", "Traffic": one},
+		}}), nil
+	}))
+	china := Credentials{SiteType: domain.SiteChina, AccessKeyID: "SAME-AK", AccessKeySecret: "SK"}
+	intl := Credentials{SiteType: domain.SiteInternational, AccessKeyID: "SAME-AK", AccessKeySecret: "SK"}
+	for i := 0; i < 2; i++ {
+		if _, err := client.GetTraffic(context.Background(), china, domain.ScopeChina); err != nil {
+			t.Fatalf("china traffic: %v", err)
+		}
+	}
+	if _, err := client.GetTraffic(context.Background(), intl, domain.ScopeChina); err != nil {
+		t.Fatalf("international traffic: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("same AccessKey ID on different sites must not share cache, calls=%d", calls)
 	}
 }

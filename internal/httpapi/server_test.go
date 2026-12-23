@@ -445,6 +445,29 @@ func TestTrustedProxyClientIP(t *testing.T) {
 	if got := srv2.clientIP(req2); got != "203.0.113.55" {
 		t.Fatalf("trusted proxy XFF not honored: %s", got)
 	}
+	// A client-supplied leading entry must not override the address appended by
+	// the trusted proxy (nginx $proxy_add_x_forwarded_for preserves client data).
+	req3 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req3.RemoteAddr = "127.0.0.1:9999"
+	req3.Header.Set("X-Forwarded-For", "1.2.3.4, 203.0.113.77")
+	if got := srv2.clientIP(req3); got != "203.0.113.77" {
+		t.Fatalf("spoofed leading XFF entry was trusted: %s", got)
+	}
+	// Multiple header lines are combined and scanned from the right.
+	req4 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req4.RemoteAddr = "127.0.0.1:9999"
+	req4.Header.Add("X-Forwarded-For", "9.9.9.9")
+	req4.Header.Add("X-Forwarded-For", "203.0.113.88")
+	if got := srv2.clientIP(req4); got != "203.0.113.88" {
+		t.Fatalf("multiple XFF header lines not handled: %s", got)
+	}
+	// Malformed nearest entry must fall back to the proxy peer, not trust the left side.
+	req5 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req5.RemoteAddr = "127.0.0.1:9999"
+	req5.Header.Set("X-Forwarded-For", "203.0.113.90, not-an-ip")
+	if got := srv2.clientIP(req5); got != "127.0.0.1" {
+		t.Fatalf("malformed XFF must fall back to peer: %s", got)
+	}
 }
 
 func TestSingleModeCanReplaceOnlyInstance(t *testing.T) {
@@ -519,5 +542,211 @@ func TestJSONRejectsTrailingPayload(t *testing.T) {
 	te.handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("trailing JSON must be rejected, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAcceptsGzipHonorsQuality(t *testing.T) {
+	cases := []struct {
+		header string
+		want   bool
+	}{
+		{"", false},
+		{"gzip", true},
+		{"br, gzip", true},
+		{"gzip;q=0.8", true},
+		{"gzip;q=0", false},
+		{"GZIP; q=0.000", false},
+		{"*;q=0", false},
+		{"*", true},
+		{"deflate, br", false},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		if tc.header != "" {
+			req.Header.Set("Accept-Encoding", tc.header)
+		}
+		if got := acceptsGzip(req); got != tc.want {
+			t.Fatalf("acceptsGzip(%q) = %v, want %v", tc.header, got, tc.want)
+		}
+	}
+}
+
+func TestConditionalResponsesSetVaryHeaderOn304(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("single")
+	res := te.do(http.MethodGet, "/api/v1/overview", nil, true, false)
+	if res.Code != http.StatusOK {
+		t.Fatalf("overview: %d %s", res.Code, res.Body.String())
+	}
+	if got := res.Header().Get("Vary"); got != "Accept-Encoding" {
+		t.Fatalf("200 response Vary = %q, want Accept-Encoding", got)
+	}
+	etag := res.Header().Get("ETag")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+	req.RemoteAddr = "192.0.2.10:12345"
+	req.Header.Set("If-None-Match", etag)
+	req.Header.Set("Accept-Encoding", "gzip")
+	for _, c := range te.cookies {
+		req.AddCookie(c)
+	}
+	rec := httptest.NewRecorder()
+	te.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("expected 304, got %d", rec.Code)
+	}
+	if got := rec.Header().Get("Vary"); got != "Accept-Encoding" {
+		t.Fatalf("304 response Vary = %q, want Accept-Encoding", got)
+	}
+}
+
+func TestOversizedRequestBodyRejected(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("single")
+	// Valid JSON followed by enough whitespace to exceed the 1 MiB body limit.
+	body := `{"password":"password-12345"}` + strings.Repeat(" ", maxRequestBodyBytes+16)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(body))
+	req.RemoteAddr = "192.0.2.10:12345"
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	te.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversized body must be rejected, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestDiscoveryAndAccountRejectInvalidRegion(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("multi")
+	res := te.do(http.MethodPost, "/api/v1/discovery", map[string]any{
+		"site_type": "china", "access_key_id": "AK", "access_key_secret": "SK", "region_id": "cn-hangzhou.evil.com/x",
+	}, true, true)
+	if res.Code != http.StatusBadRequest || decodeBody(t, res)["error"] != "invalid_region" {
+		t.Fatalf("invalid discovery region: %d %s", res.Code, res.Body.String())
+	}
+	res = te.do(http.MethodPost, "/api/v1/accounts", map[string]any{
+		"name": "测试账号", "site_type": "china", "access_key_id": "AKID-TEST", "access_key_secret": "SECRET-TEST", "region_id": "cn-hangzhou/x",
+		"pool": map[string]any{"quota_gb": 20, "warning_gb": 16, "stop_gb": 18, "guard_mode": "stop"},
+		"instances": []any{map[string]any{
+			"instance_id": "i-test-1", "stop_mode": domain.StopModeStopCharging, "guard_auto_stop": true,
+		}},
+	}, true, true)
+	if res.Code != http.StatusBadRequest || decodeBody(t, res)["error"] != "invalid_region" {
+		t.Fatalf("invalid account region: %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestInstanceActionConflictReturns409(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("single")
+	if res := te.createAccount([]string{"i-test-1"}); res.Code != http.StatusCreated {
+		t.Fatalf("create account: %d %s", res.Code, res.Body.String())
+	}
+	instID := int64(decodeBody(t, te.do(http.MethodGet, "/api/v1/overview", nil, true, false))["instances"].([]any)[0].(map[string]any)["id"].(float64))
+	payload, _ := json.Marshal(map[string]any{"instance_id": instID, "action": "stop", "source": "manual"})
+	if _, _, err := te.st.EnqueueJob(context.Background(), domain.Job{
+		Type: domain.JobInstanceAction, PoolID: 1, InstanceID: instID, Payload: string(payload),
+	}); err != nil {
+		t.Fatalf("seed active job: %v", err)
+	}
+	res := te.do(http.MethodPost, "/api/v1/instances/"+strconv.FormatInt(instID, 10)+"/actions/start", map[string]any{}, true, true)
+	if res.Code != http.StatusConflict || decodeBody(t, res)["error"] != "instance_action_pending" {
+		t.Fatalf("expected 409 instance_action_pending, got %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestSettingsAcceptPlainSMTPAndEnforcePasswordMaxLength(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("single")
+	res := te.do(http.MethodPut, "/api/v1/settings", map[string]any{
+		"timezone": "Asia/Shanghai", "public_enabled": false, "public_show_history": false, "guard_interval_sec": 300, "billing_enabled": true,
+		"notifications": map[string]any{
+			"email": map[string]any{
+				"enabled": true, "host": "smtp.example.com", "port": 587,
+				"username": "user@example.com", "to": "ops@example.com", "security": "none",
+			},
+		},
+	}, true, true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("security=none must be accepted: %d %s", res.Code, res.Body.String())
+	}
+	res = te.do(http.MethodPut, "/api/v1/admin/password", map[string]any{
+		"current_password": "password-12345", "new_password": strings.Repeat("a", 257),
+	}, true, true)
+	if res.Code != http.StatusBadRequest || decodeBody(t, res)["error"] != "invalid_password" {
+		t.Fatalf("over-long password must be rejected: %d %s", res.Code, res.Body.String())
+	}
+	res = te.do(http.MethodPost, "/api/v1/auth/login", map[string]any{"password": strings.Repeat("a", 100000)}, false, false)
+	if res.Code != http.StatusUnauthorized {
+		t.Fatalf("over-long login password must be rejected cleanly: %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestGuardResumeQueuesFreshRecheck(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("single")
+	if res := te.createAccount([]string{"i-test-1"}); res.Code != http.StatusCreated {
+		t.Fatalf("create account: %d %s", res.Code, res.Body.String())
+	}
+	if res := te.do(http.MethodPost, "/api/v1/pools/1/guard/pause", nil, true, true); res.Code != http.StatusOK {
+		t.Fatalf("pause: %d %s", res.Code, res.Body.String())
+	}
+	before, err := te.st.ListActiveJobs(context.Background(), domain.JobRefreshPool)
+	if err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	res := te.do(http.MethodPost, "/api/v1/pools/1/guard/resume", nil, true, true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", res.Code, res.Body.String())
+	}
+	after, err := te.st.ListActiveJobs(context.Background(), domain.JobRefreshPool)
+	if err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	if len(after) <= len(before) {
+		t.Fatalf("resuming guard must enqueue an immediate recheck, before=%d after=%d", len(before), len(after))
+	}
+}
+
+func TestPoolThresholdsRejectOutOfRangeValues(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("multi")
+	build := func(quota, warning, stop float64) map[string]any {
+		return map[string]any{
+			"name": "越界测试", "site_type": "china", "access_key_id": "AKID-TEST", "access_key_secret": "SECRET-TEST", "region_id": "cn-hangzhou",
+			"pool":      map[string]any{"quota_gb": quota, "warning_gb": warning, "stop_gb": stop, "guard_mode": "stop"},
+			"instances": []any{map[string]any{"instance_id": "i-test-1", "stop_mode": domain.StopModeStopCharging, "guard_auto_stop": true}},
+		}
+	}
+	for _, payload := range []map[string]any{
+		build(0.0001, 0.00008, 0.00009),
+		build(2e9, 1.6e9, 1.8e9),
+	} {
+		res := te.do(http.MethodPost, "/api/v1/accounts", payload, true, true)
+		if res.Code != http.StatusBadRequest || decodeBody(t, res)["error"] != "invalid_thresholds" {
+			t.Fatalf("out-of-range thresholds must be rejected: %d %s", res.Code, res.Body.String())
+		}
+	}
+}
+
+func TestUpdatePoolQueuesFreshRecheck(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("single")
+	if res := te.createAccount([]string{"i-test-1"}); res.Code != http.StatusCreated {
+		t.Fatalf("create account: %d %s", res.Code, res.Body.String())
+	}
+	before, err := te.st.ListActiveJobs(context.Background(), domain.JobRefreshPool)
+	if err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	res := te.do(http.MethodPatch, "/api/v1/pools/1", map[string]any{"quota_gb": 30, "warning_gb": 24, "stop_gb": 27}, true, true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("update pool: %d %s", res.Code, res.Body.String())
+	}
+	after, err := te.st.ListActiveJobs(context.Background(), domain.JobRefreshPool)
+	if err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	if len(after) <= len(before) {
+		t.Fatalf("pool update must queue a fresh recheck job, before=%d after=%d", len(before), len(after))
 	}
 }
