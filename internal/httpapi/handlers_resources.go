@@ -476,7 +476,8 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 			DisplayOrder: order, StopMode: stopMode, GuardAutoStop: autoStop,
 			KeepAliveEnabled: input.KeepAliveEnabled != nil && *input.KeepAliveEnabled,
 			ScheduleEnabled:  input.ScheduleEnabled != nil && *input.ScheduleEnabled,
-			ScheduleMode:     input.ScheduleMode, StartTime: input.StartTime, StopTime: input.StopTime, StartCron: strings.TrimSpace(input.StartCron), StopCron: strings.TrimSpace(input.StopCron),
+			ScheduleMode:     strings.TrimSpace(input.ScheduleMode), StartTime: strings.TrimSpace(input.StartTime), StopTime: strings.TrimSpace(input.StopTime),
+			StartCron: strings.TrimSpace(input.StartCron), StopCron: strings.TrimSpace(input.StopCron),
 		}
 		if schedule.ScheduleMode == "" {
 			schedule.ScheduleMode = domain.ScheduleSimple
@@ -1018,11 +1019,18 @@ func (s *Server) addInstance(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if len(infos) == 0 || infos[0].InstanceID != req.InstanceID {
+	var matched *aliyun.InstanceInfo
+	for i := range infos {
+		if infos[i].InstanceID == req.InstanceID {
+			matched = &infos[i]
+			break
+		}
+	}
+	if matched == nil {
 		writeError(w, r, http.StatusNotFound, "instance_not_found", "阿里云未找到该实例")
 		return
 	}
-	info := infos[0]
+	info := *matched
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		name = info.Name
@@ -1047,7 +1055,8 @@ func (s *Server) addInstance(w http.ResponseWriter, r *http.Request) {
 		StopMode: validStopMode(req.StopMode), GuardAutoStop: autoStop,
 		KeepAliveEnabled: req.KeepAliveEnabled != nil && *req.KeepAliveEnabled,
 		ScheduleEnabled:  req.ScheduleEnabled != nil && *req.ScheduleEnabled,
-		ScheduleMode:     req.ScheduleMode, StartTime: req.StartTime, StopTime: req.StopTime, StartCron: strings.TrimSpace(req.StartCron), StopCron: strings.TrimSpace(req.StopCron),
+		ScheduleMode:     strings.TrimSpace(req.ScheduleMode), StartTime: strings.TrimSpace(req.StartTime), StopTime: strings.TrimSpace(req.StopTime),
+		StartCron: strings.TrimSpace(req.StartCron), StopCron: strings.TrimSpace(req.StopCron),
 	}
 	if inst.ScheduleMode == "" {
 		inst.ScheduleMode = domain.ScheduleSimple

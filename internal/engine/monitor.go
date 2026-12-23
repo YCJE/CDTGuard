@@ -175,6 +175,10 @@ func (e *Engine) refreshPoolInstances(ctx context.Context, acc domain.CloudAccou
 			}
 			rt.Status = info.Status
 			rt.StatusUpdatedAt = &now
+			if rt.Status == domain.StatusRunning {
+				rt.KeepAliveFailures = 0
+				rt.KeepAliveNextAt = nil
+			}
 			rt.InstanceType = info.InstanceType
 			rt.ChargeType = info.ChargeType
 			rt.InternetChargeType = info.InternetChargeType

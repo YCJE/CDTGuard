@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle, ArrowLeft, CalendarClock, Clock3, Eye, IdCard, Power, Play, RefreshCw, Settings2, ShieldAlert,
   ShieldCheck, Trash2, Wallet, Zap,
@@ -32,13 +32,20 @@ export function InstancePage() {
   const [busy, setBusy] = useState('')
   const [confirm, setConfirm] = useState<null | { kind: 'stop' | 'stale-start' | 'delete' }>(null)
   const [confirmBusy, setConfirmBusy] = useState(false)
+  const historySeq = useRef(0)
 
   const loadHistory = useCallback(async () => {
     if (!inst) return
+    const seq = ++historySeq.current
     setHistoryLoading(true)
-    try { setHistory(await apiGet<HistoryResponse>(`/api/v1/instances/${inst.id}/history?range=${range}`)) }
-    catch { setHistory(null) }
-    finally { setHistoryLoading(false) }
+    try {
+      const data = await apiGet<HistoryResponse>(`/api/v1/instances/${inst.id}/history?range=${range}`)
+      if (historySeq.current === seq) setHistory(data)
+    } catch {
+      if (historySeq.current === seq) setHistory(null)
+    } finally {
+      if (historySeq.current === seq) setHistoryLoading(false)
+    }
   }, [inst?.id, range])
 
   useEffect(() => {

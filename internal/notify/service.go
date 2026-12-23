@@ -37,13 +37,13 @@ func New() *Service {
 
 func EnabledChannels(cfg domain.NotificationConfig) []string {
 	channels := make([]string, 0, 3)
-	if cfg.Email.Enabled && cfg.Email.Host != "" && cfg.Email.To != "" {
+	if cfg.Email.Enabled && strings.TrimSpace(cfg.Email.Host) != "" && strings.TrimSpace(cfg.Email.To) != "" {
 		channels = append(channels, domain.ChannelEmail)
 	}
-	if cfg.Telegram.Enabled && cfg.Telegram.Token != "" && cfg.Telegram.ChatID != "" {
+	if cfg.Telegram.Enabled && strings.TrimSpace(cfg.Telegram.Token) != "" && strings.TrimSpace(cfg.Telegram.ChatID) != "" {
 		channels = append(channels, domain.ChannelTelegram)
 	}
-	if cfg.Webhook.Enabled && cfg.Webhook.URL != "" {
+	if cfg.Webhook.Enabled && strings.TrimSpace(cfg.Webhook.URL) != "" {
 		channels = append(channels, domain.ChannelWebhook)
 	}
 	return channels
@@ -63,6 +63,10 @@ func (s *Service) Send(ctx context.Context, channel string, event domain.Notific
 }
 
 func sendEmail(ctx context.Context, cfg domain.EmailConfig, event domain.NotificationEvent) error {
+	cfg.Host = strings.TrimSpace(cfg.Host)
+	cfg.Username = strings.TrimSpace(cfg.Username)
+	cfg.To = strings.TrimSpace(cfg.To)
+	cfg.Security = strings.TrimSpace(cfg.Security)
 	if cfg.Host == "" || cfg.Port == 0 || cfg.Username == "" || cfg.To == "" {
 		return errors.New("SMTP host, port, username and recipient are required")
 	}
@@ -213,8 +217,10 @@ func (s *Service) sendTelegram(ctx context.Context, cfg domain.TelegramConfig, e
 	if baseURL == "" {
 		baseURL = "https://api.telegram.org"
 	}
-	endpoint := baseURL + "/bot" + cfg.Token + "/sendMessage"
-	payload, _ := json.Marshal(map[string]any{"chat_id": cfg.ChatID, "text": eventText(event), "disable_web_page_preview": true})
+	token := strings.TrimSpace(cfg.Token)
+	chatID := strings.TrimSpace(cfg.ChatID)
+	endpoint := baseURL + "/bot" + token + "/sendMessage"
+	payload, _ := json.Marshal(map[string]any{"chat_id": chatID, "text": eventText(event), "disable_web_page_preview": true})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(payload)))
 	if err != nil {
 		return err
@@ -226,12 +232,12 @@ func (s *Service) sendTelegram(ctx context.Context, cfg domain.TelegramConfig, e
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("telegram request failed: %s", redactSecret(err.Error(), cfg.Token))
+		return fmt.Errorf("telegram request failed: %s", redactSecret(err.Error(), token))
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("telegram HTTP %d: %s", resp.StatusCode, truncateErrorText(redactSecret(strings.TrimSpace(string(body)), cfg.Token), 300))
+		return fmt.Errorf("telegram HTTP %d: %s", resp.StatusCode, truncateErrorText(redactSecret(strings.TrimSpace(string(body)), token), 300))
 	}
 	return nil
 }
@@ -268,7 +274,7 @@ func (s *Service) sendWebhook(ctx context.Context, cfg domain.WebhookConfig, eve
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.URL, strings.NewReader(string(payload)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSpace(cfg.URL), strings.NewReader(string(payload)))
 	if err != nil {
 		return err
 	}

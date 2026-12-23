@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Activity, AlertTriangle, ArrowRight, CalendarClock, CheckCircle2, ChevronRight, Clock3, Cloud, Coins,
   Eye, Gauge, Layers, Pause, Play, Plus, Power, RefreshCw, Search, Server,
@@ -386,6 +386,7 @@ function SingleDashboard({ pool, instances, pending, onRefreshPool, onEditPool, 
   const [range, setRange] = useState<'24h' | 'month'>('month')
   const [history, setHistory] = useState<HistoryResponse | null>(null)
   const [historyLoading, setHistoryLoading] = useState(false)
+  const historySeq = useRef(0)
   const billing = useBillingSummary(pool.account_id, pool.fetched_at)
   const fresh = poolFreshness(pool)
   const latched = pool.protection_status === 'latched'
@@ -394,13 +395,15 @@ function SingleDashboard({ pool, instances, pending, onRefreshPool, onEditPool, 
   const actionBusy = inst ? Boolean(pending[`inst-action-${inst.id}`]) : false
 
   const loadHistory = useCallback(async (instID: number, nextRange: '24h' | 'month') => {
+    const seq = ++historySeq.current
     setHistoryLoading(true)
     try {
-      setHistory(await apiGet<HistoryResponse>(`/api/v1/instances/${instID}/history?range=${nextRange}`))
+      const data = await apiGet<HistoryResponse>(`/api/v1/instances/${instID}/history?range=${nextRange}`)
+      if (historySeq.current === seq) setHistory(data)
     } catch {
-      setHistory(null)
+      if (historySeq.current === seq) setHistory(null)
     } finally {
-      setHistoryLoading(false)
+      if (historySeq.current === seq) setHistoryLoading(false)
     }
   }, [])
 

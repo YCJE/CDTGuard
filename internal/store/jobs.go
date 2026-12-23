@@ -324,6 +324,7 @@ func (s *Store) PruneRuntimeData(ctx context.Context, now time.Time) error {
 			{`DELETE FROM action_events WHERE created_at < ?`, nowUnix - 60*day},
 			{`DELETE FROM events WHERE created_at < ?`, nowUnix - 180*day},
 			{`DELETE FROM audit_logs WHERE created_at < ?`, nowUnix - 365*day},
+			{`DELETE FROM traffic_samples WHERE sampled_at < ?`, nowUnix - 14*day},
 			{`DELETE FROM traffic_hourly WHERE billing_month < ?`, hourCutoff},
 			{`DELETE FROM traffic_daily WHERE billing_month < ?`, dayCutoff},
 		}

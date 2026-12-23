@@ -31,6 +31,11 @@ func TestEnabledChannels(t *testing.T) {
 	if got := EnabledChannels(cfg); len(got) != 2 {
 		t.Fatalf("telegram without chat id must be disabled, got %#v", got)
 	}
+	cfg.Telegram.ChatID = "42"
+	cfg.Email.Host = "   "
+	if got := EnabledChannels(cfg); len(got) != 2 {
+		t.Fatalf("whitespace-only host must be treated as unconfigured, got %#v", got)
+	}
 }
 
 func TestWebhookSendsJSONAndSignature(t *testing.T) {
@@ -48,7 +53,7 @@ func TestWebhookSendsJSONAndSignature(t *testing.T) {
 		ID: "evt_1", Type: "guard_triggered", Title: "触发熔断", Summary: "流量池达到停机线",
 		Fields: map[string]string{"当前流量": "19.35 GB"}, CreatedAt: time.Now().UTC(),
 	}
-	cfg := domain.NotificationConfig{Webhook: domain.WebhookConfig{URL: srv.URL, Secret: "topsecret"}}
+	cfg := domain.NotificationConfig{Webhook: domain.WebhookConfig{URL: "  " + srv.URL + "  ", Secret: "topsecret"}}
 	if err := svc.Send(context.Background(), domain.ChannelWebhook, event, cfg); err != nil {
 		t.Fatalf("send webhook: %v", err)
 	}
@@ -128,7 +133,7 @@ func TestTelegramUsesChatAndBaseURL(t *testing.T) {
 	defer srv.Close()
 	svc := New()
 	event := domain.NotificationEvent{Type: "guard_warning", Title: "流量预警", Summary: "达到预警线", Fields: map[string]string{"流量池": "杭州"}}
-	cfg := domain.NotificationConfig{Telegram: domain.TelegramConfig{Token: "123:abc", ChatID: "98765", BaseURL: srv.URL}}
+	cfg := domain.NotificationConfig{Telegram: domain.TelegramConfig{Token: " 123:abc ", ChatID: " 98765 ", BaseURL: " " + srv.URL + " "}}
 	if err := svc.Send(context.Background(), domain.ChannelTelegram, event, cfg); err != nil {
 		t.Fatalf("send telegram: %v", err)
 	}

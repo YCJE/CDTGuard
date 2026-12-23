@@ -371,10 +371,21 @@ func (e *Engine) handleActionFailure(ctx context.Context, p actionPayload, actio
 			PoolID:  inst.PoolID, InstanceID: inst.ID,
 			Fields: map[string]string{"实例": inst.Name, "流量池": poolName, "错误": actionErr.Error()}}, true)
 	case domain.SourceKeepAlive:
+		// Serialize the failure-state read/modify/write with monitor cycles and
+		// other actions so a concurrent runtime refresh cannot drop the backoff.
+		unlock := e.poolLock(inst.PoolID)
 		rt, _, _ := e.store.GetInstanceRuntime(ctx, inst.ID)
+		if rt.Status == domain.StatusRunning {
+			// A concurrent monitor refresh already observed the instance running;
+			// this failure is stale and must not poison the next failure streak.
+			_ = e.store.UpdateKeepAliveState(ctx, inst.ID, 0, nil)
+			unlock()
+			return
+		}
 		failures := rt.KeepAliveFailures + 1
 		next := e.now().Add(keepaliveBackoff(failures))
 		_ = e.store.UpdateKeepAliveState(ctx, inst.ID, failures, &next)
+		unlock()
 		severity := "warning"
 		notifyOutbox := failures == 3 || (failures >= 10 && failures%10 == 0)
 		if failures < 3 {
@@ -698,6 +709,12 @@ func (e *Engine) runRefreshStatus(ctx context.Context, job domain.Job) (string, 
 	}
 	rt.Status = found.Status
 	rt.StatusUpdatedAt = &now
+	if rt.Status == domain.StatusRunning {
+		// The instance has recovered (possibly externally); clear any stale
+		// keepalive failure streak so UI state and future notifications reset.
+		rt.KeepAliveFailures = 0
+		rt.KeepAliveNextAt = nil
+	}
 	rt.InstanceType = found.InstanceType
 	rt.ChargeType = found.ChargeType
 	rt.InternetChargeType = found.InternetChargeType

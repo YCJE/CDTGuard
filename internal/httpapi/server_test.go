@@ -707,6 +707,31 @@ func TestGuardResumeQueuesFreshRecheck(t *testing.T) {
 	}
 }
 
+func TestNormalizeNotificationConfigTrimsInputs(t *testing.T) {
+	cfg := domain.NotificationConfig{
+		Email:    domain.EmailConfig{Enabled: true, Host: " smtp.example.com ", Port: 465, Username: " user@example.com ", To: " ops@example.com ", Password: "secret", Security: " SSL "},
+		Telegram: domain.TelegramConfig{Enabled: true, Token: " 1:abc ", ChatID: " 42 ", BaseURL: " https://api.telegram.org ", ProxyURL: " socks5://127.0.0.1:1080 "},
+		Webhook:  domain.WebhookConfig{Enabled: true, URL: " https://example.com/hook ", Secret: " keep spaces "},
+	}
+	normalizeNotificationConfig(&cfg)
+	if cfg.Email.Host != "smtp.example.com" || cfg.Email.Username != "user@example.com" || cfg.Email.To != "ops@example.com" || cfg.Email.Security != "ssl" {
+		t.Fatalf("email fields not normalized: %#v", cfg.Email)
+	}
+	if cfg.Telegram.Token != "1:abc" || cfg.Telegram.ChatID != "42" || cfg.Telegram.BaseURL != "https://api.telegram.org" || cfg.Telegram.ProxyURL != "socks5://127.0.0.1:1080" {
+		t.Fatalf("telegram fields not normalized: %#v", cfg.Telegram)
+	}
+	if cfg.Webhook.URL != "https://example.com/hook" || cfg.Webhook.Secret != " keep spaces " {
+		t.Fatalf("webhook fields not normalized: %#v", cfg.Webhook)
+	}
+	if err := validateNotificationConfig(cfg); err != nil {
+		t.Fatalf("normalized config should validate: %v", err)
+	}
+	cfg.Telegram.Token = "bad\nline"
+	if err := validateNotificationConfig(cfg); err == nil {
+		t.Fatal("Telegram token with newline must be rejected")
+	}
+}
+
 func TestPoolThresholdsRejectOutOfRangeValues(t *testing.T) {
 	te := newTestEnv(t)
 	te.setup("multi")

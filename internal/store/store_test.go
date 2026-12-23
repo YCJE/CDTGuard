@@ -67,6 +67,8 @@ func TestPruneRuntimeData(t *testing.T) {
 	exec(`INSERT INTO traffic_hourly(pool_id,hour_at,billing_month,used_gb) VALUES(?,2,'2026-11',1)`, pool.ID)
 	exec(`INSERT INTO traffic_daily(pool_id,day_at,billing_month,used_gb) VALUES(?,1,'2023-01',1)`, pool.ID)
 	exec(`INSERT INTO traffic_daily(pool_id,day_at,billing_month,used_gb) VALUES(?,2,'2026-01',1)`, pool.ID)
+	exec(`INSERT INTO traffic_samples(pool_id,billing_month,sampled_at,fetched_at,used_gb,source,by_region_json) VALUES(?,'2026-12',?,?,1,'auto','{}')`, pool.ID, nowUnix-20*day, nowUnix-20*day)
+	exec(`INSERT INTO traffic_samples(pool_id,billing_month,sampled_at,fetched_at,used_gb,source,by_region_json) VALUES(?,'2026-12',?,?,2,'auto','{}')`, pool.ID, nowUnix-day, nowUnix-day)
 
 	if err = st.PruneRuntimeData(ctx, now); err != nil {
 		t.Fatalf("prune: %v", err)
@@ -98,6 +100,12 @@ func TestPruneRuntimeData(t *testing.T) {
 		if got := count(c.query); got != c.want {
 			t.Fatalf("%s: got %d rows, want %d", c.name, got, c.want)
 		}
+	}
+	if got := count(`SELECT COUNT(*) FROM traffic_samples WHERE sampled_at=?`, nowUnix-20*day); got != 0 {
+		t.Fatalf("old traffic sample removed: got %d rows, want 0", got)
+	}
+	if got := count(`SELECT COUNT(*) FROM traffic_samples WHERE sampled_at=?`, nowUnix-day); got != 1 {
+		t.Fatalf("recent traffic sample kept: got %d rows, want 1", got)
 	}
 }
 

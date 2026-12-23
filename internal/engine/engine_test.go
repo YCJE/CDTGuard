@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,16 +19,19 @@ import (
 )
 
 type fakeProvider struct {
-	mu           sync.Mutex
-	traffic      map[string]float64 // scope -> GB
-	trafficErr   error
-	fetchedAt    time.Time
-	instances    map[string]aliyun.InstanceInfo // cloud ID -> info
-	controlCalls []string
-	controlErr   error
-	balance      aliyun.BillingBalance
-	bills        aliyun.BillingCosts
-	cdtBill      aliyun.BillingCosts
+	mu               sync.Mutex
+	traffic          map[string]float64 // scope -> GB
+	trafficErr       error
+	fetchedAt        time.Time
+	instances        map[string]aliyun.InstanceInfo // cloud ID -> info
+	controlCalls     []string
+	controlErr       error
+	balance          aliyun.BillingBalance
+	balanceErr       error
+	bills            aliyun.BillingCosts
+	instanceBillsErr error
+	cdtBill          aliyun.BillingCosts
+	cdtBillErr       error
 }
 
 func newFakeProvider() *fakeProvider {
@@ -97,12 +101,21 @@ func (f *fakeProvider) ControlInstance(ctx context.Context, cred aliyun.Credenti
 }
 
 func (f *fakeProvider) GetBalance(ctx context.Context, cred aliyun.Credentials) (aliyun.BillingBalance, error) {
+	if f.balanceErr != nil {
+		return aliyun.BillingBalance{}, f.balanceErr
+	}
 	return f.balance, nil
 }
 func (f *fakeProvider) GetInstanceBills(ctx context.Context, cred aliyun.Credentials, cycle string) (aliyun.BillingCosts, error) {
+	if f.instanceBillsErr != nil {
+		return aliyun.BillingCosts{}, f.instanceBillsErr
+	}
 	return f.bills, nil
 }
 func (f *fakeProvider) GetCDTBill(ctx context.Context, cred aliyun.Credentials, cycle string) (aliyun.BillingCosts, error) {
+	if f.cdtBillErr != nil {
+		return aliyun.BillingCosts{}, f.cdtBillErr
+	}
 	return f.cdtBill, nil
 }
 
@@ -687,6 +700,102 @@ func TestBillingRefreshStoresCache(t *testing.T) {
 	a := view.Accounts[0]
 	if a.Balance == nil || *a.Balance != 88.5 || a.CDTBill == nil || *a.CDTBill != 3.21 || len(a.InstanceBills) != 1 || a.InstanceBills[0].Amount == nil || *a.InstanceBills[0].Amount != 12.34 {
 		t.Fatalf("unexpected billing view: %#v", a)
+	}
+}
+
+func TestBillingPartialFailureMarksJobFailed(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	te.fake.balanceErr = errors.New("balance forbidden")
+	job, _, err := te.eng.enqueue(ctx, domain.Job{Type: domain.JobBillingRefresh, AccountID: te.account.ID})
+	if err != nil {
+		t.Fatalf("enqueue billing: %v", err)
+	}
+	te.drain(t)
+	got, _ := te.st.GetJob(ctx, job.ID)
+	if got.Status != domain.JobFailed {
+		t.Fatalf("partial billing failure must fail job, got status=%s result=%q", got.Status, got.Result)
+	}
+	if !strings.Contains(got.Error, "余额") || !strings.Contains(got.Error, "balance forbidden") {
+		t.Fatalf("job error should describe failed component: %q", got.Error)
+	}
+	view, err := te.st.BuildBillingView(ctx, te.now)
+	if err != nil {
+		t.Fatalf("billing view: %v", err)
+	}
+	if len(view.Accounts) != 1 {
+		t.Fatalf("expected one account, got %#v", view.Accounts)
+	}
+	if view.Accounts[0].BalanceError == "" {
+		t.Fatalf("balance error must be persisted for UI: %#v", view.Accounts[0])
+	}
+	if view.Accounts[0].CDTBill == nil {
+		t.Fatalf("successful CDT bill should still be cached on partial failure: %#v", view.Accounts[0])
+	}
+}
+
+func TestRefreshStatusResetsKeepAliveFailuresOnRunning(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	rt := te.runtime(t, te.instance.ID)
+	rt.Status = domain.StatusStopped
+	rt.KeepAliveFailures = 3
+	nextAt := te.now.Add(15 * time.Minute)
+	rt.KeepAliveNextAt = &nextAt
+	if err := te.st.SaveInstanceRuntime(ctx, rt); err != nil {
+		t.Fatalf("save runtime: %v", err)
+	}
+	// The provider fake reports the instance as Running (set in setupEnv).
+	if _, err := te.eng.runRefreshStatus(ctx, domain.Job{InstanceID: te.instance.ID}); err != nil {
+		t.Fatalf("refresh status: %v", err)
+	}
+	got := te.runtime(t, te.instance.ID)
+	if got.Status != domain.StatusRunning || got.KeepAliveFailures != 0 || got.KeepAliveNextAt != nil {
+		t.Fatalf("observing Running must clear stale keepalive failure state: %#v", got)
+	}
+}
+
+func TestMonitorRefreshResetsKeepAliveFailuresOnRunning(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	rt := te.runtime(t, te.instance.ID)
+	rt.Status = domain.StatusStopped
+	rt.KeepAliveFailures = 2
+	nextAt := te.now.Add(10 * time.Minute)
+	rt.KeepAliveNextAt = &nextAt
+	if err := te.st.SaveInstanceRuntime(ctx, rt); err != nil {
+		t.Fatalf("save runtime: %v", err)
+	}
+	if _, err := te.eng.runMonitorPool(ctx, domain.Job{PoolID: te.pool.ID}, "auto"); err != nil {
+		t.Fatalf("monitor: %v", err)
+	}
+	got := te.runtime(t, te.instance.ID)
+	if got.Status != domain.StatusRunning || got.KeepAliveFailures != 0 || got.KeepAliveNextAt != nil {
+		t.Fatalf("monitor status refresh must clear stale keepalive failure state: %#v", got)
+	}
+}
+
+func TestKeepAliveFailureOnAlreadyRunningInstanceClearsState(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	rt := te.runtime(t, te.instance.ID)
+	rt.Status = domain.StatusRunning
+	rt.KeepAliveFailures = 2
+	nextAt := te.now.Add(5 * time.Minute)
+	rt.KeepAliveNextAt = &nextAt
+	if err := te.st.SaveInstanceRuntime(ctx, rt); err != nil {
+		t.Fatalf("save runtime: %v", err)
+	}
+	te.eng.handleActionFailure(ctx, actionPayload{InstanceID: te.instance.ID, Source: domain.SourceKeepAlive}, errors.New("stale already-running error"))
+	got := te.runtime(t, te.instance.ID)
+	if got.KeepAliveFailures != 0 || got.KeepAliveNextAt != nil {
+		t.Fatalf("stale failure on a running instance must clear keepalive state: %#v", got)
+	}
+	events, _ := te.st.ListEvents(ctx, 20)
+	for _, ev := range events {
+		if ev.Type == "keepalive_failed" {
+			t.Fatalf("stale failure on running instance must not emit keepalive_failed: %#v", ev)
+		}
 	}
 }
 

@@ -533,28 +533,31 @@ func (e *Engine) runBillingJob(ctx context.Context, job domain.Job) (string, err
 	now := e.now()
 	var errs []string
 	if balance, balErr := e.provider.GetBalance(ctx, cred); balErr != nil {
-		_ = e.store.SaveBillingError(ctx, acc.ID, "balance", "", balErr.Error())
+		if saveErr := e.store.SaveBillingError(ctx, acc.ID, "balance", "", balErr.Error()); saveErr != nil {
+			errs = append(errs, "余额错误状态保存失败: "+saveErr.Error())
+		}
 		errs = append(errs, "余额: "+balErr.Error())
-	} else {
-		_ = e.store.SaveBillingSuccess(ctx, acc.ID, "balance", "", map[string]any{"amount": balance.Amount, "currency": balance.Currency}, now)
+	} else if saveErr := e.store.SaveBillingSuccess(ctx, acc.ID, "balance", "", map[string]any{"amount": balance.Amount, "currency": balance.Currency}, now); saveErr != nil {
+		errs = append(errs, "余额缓存保存失败: "+saveErr.Error())
 	}
 	if bills, billErr := e.provider.GetInstanceBills(ctx, cred, cycle); billErr != nil {
-		_ = e.store.SaveBillingError(ctx, acc.ID, "instance_bill", cycle, billErr.Error())
+		if saveErr := e.store.SaveBillingError(ctx, acc.ID, "instance_bill", cycle, billErr.Error()); saveErr != nil {
+			errs = append(errs, "实例账单错误状态保存失败: "+saveErr.Error())
+		}
 		errs = append(errs, "实例账单: "+billErr.Error())
-	} else {
-		_ = e.store.SaveBillingSuccess(ctx, acc.ID, "instance_bill", cycle, map[string]any{"costs": bills.ByItem, "currency": bills.Currency}, now)
+	} else if saveErr := e.store.SaveBillingSuccess(ctx, acc.ID, "instance_bill", cycle, map[string]any{"costs": bills.ByItem, "currency": bills.Currency}, now); saveErr != nil {
+		errs = append(errs, "实例账单缓存保存失败: "+saveErr.Error())
 	}
 	if cdt, cdtErr := e.provider.GetCDTBill(ctx, cred, cycle); cdtErr != nil {
-		_ = e.store.SaveBillingError(ctx, acc.ID, "cdt_bill", cycle, cdtErr.Error())
+		if saveErr := e.store.SaveBillingError(ctx, acc.ID, "cdt_bill", cycle, cdtErr.Error()); saveErr != nil {
+			errs = append(errs, "CDT 账单错误状态保存失败: "+saveErr.Error())
+		}
 		errs = append(errs, "CDT账单: "+cdtErr.Error())
-	} else {
-		_ = e.store.SaveBillingSuccess(ctx, acc.ID, "cdt_bill", cycle, map[string]any{"total": cdt.Total, "currency": cdt.Currency}, now)
-	}
-	if len(errs) == 3 {
-		return "", errors.New(strings.Join(errs, "; "))
+	} else if saveErr := e.store.SaveBillingSuccess(ctx, acc.ID, "cdt_bill", cycle, map[string]any{"total": cdt.Total, "currency": cdt.Currency}, now); saveErr != nil {
+		errs = append(errs, "CDT 账单缓存保存失败: "+saveErr.Error())
 	}
 	if len(errs) > 0 {
-		return "账单部分刷新失败: " + strings.Join(errs, "; "), nil
+		return "", errors.New(strings.Join(errs, "; "))
 	}
 	return "账单已刷新", nil
 }

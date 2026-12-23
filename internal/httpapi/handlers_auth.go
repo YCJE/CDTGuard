@@ -218,6 +218,18 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, scrubSettings(settings))
 }
 
+func normalizeNotificationConfig(cfg *domain.NotificationConfig) {
+	cfg.Email.Host = strings.TrimSpace(cfg.Email.Host)
+	cfg.Email.Username = strings.TrimSpace(cfg.Email.Username)
+	cfg.Email.To = strings.TrimSpace(cfg.Email.To)
+	cfg.Email.Security = strings.ToLower(strings.TrimSpace(cfg.Email.Security))
+	cfg.Telegram.Token = strings.TrimSpace(cfg.Telegram.Token)
+	cfg.Telegram.ChatID = strings.TrimSpace(cfg.Telegram.ChatID)
+	cfg.Telegram.BaseURL = strings.TrimSpace(cfg.Telegram.BaseURL)
+	cfg.Telegram.ProxyURL = strings.TrimSpace(cfg.Telegram.ProxyURL)
+	cfg.Webhook.URL = strings.TrimSpace(cfg.Webhook.URL)
+}
+
 func validateNotificationConfig(cfg domain.NotificationConfig) error {
 	email := cfg.Email
 	// Header-injection guard applies whenever the fields are present, even when
@@ -232,6 +244,9 @@ func validateNotificationConfig(cfg domain.NotificationConfig) error {
 		if email.Security != "" && !strings.EqualFold(email.Security, "ssl") && !strings.EqualFold(email.Security, "tls") && !strings.EqualFold(email.Security, "starttls") && !strings.EqualFold(email.Security, "none") {
 			return errors.New("SMTP 加密方式仅支持 ssl/tls/starttls/none")
 		}
+	}
+	if strings.ContainsAny(cfg.Telegram.Token+cfg.Telegram.ChatID, "\r\n") {
+		return errors.New("Telegram 字段不能包含换行符")
 	}
 	if tg := cfg.Telegram; tg.Enabled {
 		if strings.TrimSpace(tg.Token) == "" || strings.TrimSpace(tg.ChatID) == "" {
@@ -305,6 +320,7 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 	next.GuardIntervalSec = req.GuardIntervalSec
 	next.BillingEnabled = req.BillingEnabled
 	next.Notifications = req.Notifications
+	normalizeNotificationConfig(&next.Notifications)
 	// Blank secrets mean "keep existing".
 	if next.Notifications.Email.Password == "" {
 		next.Notifications.Email.Password = current.Notifications.Email.Password

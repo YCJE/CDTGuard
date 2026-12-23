@@ -28,7 +28,8 @@ export function PoolSettingsModal({ open, pool, onClose, onSaved }: { open: bool
     setGuardMode(pool.guard_mode)
     setAutoRecover(pool.auto_recover)
     setError('')
-  }, [open, pool])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, pool?.id])
 
   if (!pool) return null
 
@@ -138,7 +139,10 @@ export function InstanceSettingsModal({ open, instance, onClose, onSaved }: { op
     setStopCron(instance.stop_cron || '')
     setPreview({ label: '', items: [], error: '', busy: false })
     setError('')
-  }, [open, instance])
+    // Reset the form only when the modal opens or switches to another instance;
+    // live overview polling must not wipe in-progress edits.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, instance?.id])
 
   if (!instance) return null
 
@@ -704,7 +708,11 @@ export function NetworkModal({ open, instance, onClose }: { open: boolean; insta
       .catch((err) => { if (!cancelled) setError(errorMessage(err)) })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [open, instance])
+    // Re-fetch only when the modal opens or switches instance, not on every
+    // background overview refresh (which would also reset the IP reveal state
+    // and write repeated audit entries).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, instance?.id])
 
   if (!instance) return null
   return (
@@ -749,7 +757,10 @@ export function GuardResetModal({ open, pool, onClose, onDone }: { open: boolean
     setOverride(over)
     setError('')
     setBusy(false)
-  }, [open, pool])
+    // Only initialize when opening/switch pool; background polling must not
+    // reset the user's selected reset mode or an in-flight error message.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, pool?.id])
 
   if (!pool) return null
   const stillOver = pool.used_gb >= pool.stop_gb
