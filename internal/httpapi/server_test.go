@@ -7,18 +7,23 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
+	"unicode/utf8"
 
 	"cdtguard/internal/aliyun"
 	"cdtguard/internal/domain"
 	"cdtguard/internal/engine"
+	"cdtguard/internal/security"
 	"cdtguard/internal/store"
 )
 
@@ -542,6 +547,349 @@ func TestJSONRejectsTrailingPayload(t *testing.T) {
 	te.handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("trailing JSON must be rejected, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLongCloudInstanceNameIsTruncatedInsteadOfRejected(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("multi")
+	longName := strings.Repeat("云", 120) // 120 runes (>100 panel cap, <=128 Aliyun limit)
+	te.prov.instances["i-long-1"] = aliyun.InstanceInfo{
+		RegionID: "cn-hangzhou", InstanceID: "i-long-1", Name: longName, Status: domain.StatusStopped, CDTEligible: true,
+	}
+
+	// Create account without explicit instance name -> server defaults to cloud name.
+	res := te.do(http.MethodPost, "/api/v1/accounts", map[string]any{
+		"name": "长名账号", "site_type": "china", "access_key_id": "AK-LONG", "access_key_secret": "SECRET-LONG", "region_id": "cn-hangzhou",
+		"pool":      map[string]any{"quota_gb": 20, "warning_gb": 16, "stop_gb": 18},
+		"instances": []map[string]any{{"instance_id": "i-long-1", "name": longName, "public_alias": strings.Repeat("a", 100), "guard_auto_stop": true}},
+	}, true, true)
+	if res.Code != http.StatusCreated {
+		t.Fatalf("createAccount rejected long default instance name: %d %s", res.Code, res.Body.String())
+	}
+	poolID := int64(decodeBody(t, res)["pool_id"].(float64))
+
+	// addInstance path with explicit long name also truncates safely.
+	te.prov.instances["i-long-2"] = aliyun.InstanceInfo{
+		RegionID: "cn-hangzhou", InstanceID: "i-long-2", Name: longName, Status: domain.StatusStopped, CDTEligible: true,
+	}
+	res2 := te.do(http.MethodPost, "/api/v1/pools/"+strconv.FormatInt(poolID, 10)+"/instances", map[string]any{
+		"region_id": "cn-hangzhou", "instance_id": "i-long-2", "name": longName, "public_alias": "short", "guard_auto_stop": true,
+	}, true, true)
+	if res2.Code != http.StatusCreated {
+		t.Fatalf("addInstance rejected long instance name: %d %s", res2.Code, res2.Body.String())
+	}
+	instID := int64(decodeBody(t, res2)["id"].(float64))
+	inst, err := te.st.GetInstance(context.Background(), instID)
+	if err != nil {
+		t.Fatalf("get instance: %v", err)
+	}
+	if got := utf8.RuneCountInString(inst.Name); got != maxLabelLength {
+		t.Fatalf("expected truncated name of %d runes, got %d", maxLabelLength, got)
+	}
+}
+
+func TestCreateSetupTokenFailurePreservesOldTokenHash(t *testing.T) {
+	te := newTestEnv(t)
+	ctx := context.Background()
+	token1, err := createSetupToken(ctx, te.st, te.st.DataDir())
+	if err != nil {
+		t.Fatalf("initial token: %v", err)
+	}
+	tokenPath := filepath.Join(te.st.DataDir(), "setup.token")
+	if err = os.Remove(tokenPath); err != nil {
+		t.Fatalf("remove token file: %v", err)
+	}
+	// Make destination a non-empty directory so os.Rename deterministically fails
+	// on both Windows and Linux.
+	if err = os.Mkdir(tokenPath, 0o700); err != nil {
+		t.Fatalf("mkdir token path: %v", err)
+	}
+	if err = os.WriteFile(filepath.Join(tokenPath, "blocker"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+
+	if _, err = createSetupToken(ctx, te.st, te.st.DataDir()); err == nil {
+		t.Fatal("expected createSetupToken to fail when rename target is a non-empty directory")
+	}
+	dbHash, err := te.st.SetupTokenHash(ctx)
+	if err != nil {
+		t.Fatalf("read db hash: %v", err)
+	}
+	if dbHash != security.TokenHash(token1) {
+		t.Fatal("DB setup_token_hash not restored after failed rename; original token lost")
+	}
+}
+
+func TestNotificationDisabledChannelStillValidatesPortAndSecurity(t *testing.T) {
+	cfg := domain.DefaultSettings().Notifications
+	cfg.Email.Enabled = false
+	cfg.Email.Port = 70000
+	if err := validateNotificationConfig(cfg); err == nil {
+		t.Fatal("out-of-range SMTP port must be rejected even when email is disabled")
+	}
+	cfg.Email.Port = 465
+	cfg.Email.Security = "bogus"
+	if err := validateNotificationConfig(cfg); err == nil {
+		t.Fatal("invalid SMTP security must be rejected even when email is disabled")
+	}
+	cfg.Email.Security = "none"
+	if err := validateNotificationConfig(cfg); err != nil {
+		t.Fatalf("valid disabled email config rejected: %v", err)
+	}
+}
+
+func TestRequestSecureHandlesMultiValueXForwardedProto(t *testing.T) {
+	s := &Server{}
+	_, network, _ := net.ParseCIDR("127.0.0.0/8")
+	s.trusted = []*net.IPNet{network}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("X-Forwarded-Proto", "https, http")
+	if !s.requestSecure(req) {
+		t.Fatal("expected first X-Forwarded-Proto value (https) to mark request secure")
+	}
+	// Untrusted peer must never be trusted via X-Forwarded-Proto.
+	req.RemoteAddr = "198.51.100.9:12345"
+	if s.requestSecure(req) {
+		t.Fatal("untrusted peer X-Forwarded-Proto must be ignored")
+	}
+}
+
+func TestAcceptsGzipPrecedenceAndInvalidQuality(t *testing.T) {
+	cases := []struct {
+		header string
+		want   bool
+	}{
+		{"*;q=1, gzip;q=0", false},
+		{"gzip;q=0, *;q=1", false},
+		{"*;q=0.5, GZIP;Q=0", false},
+		{"gzip;q=abc", false},
+		{"gzip;q=1.5", false},
+		{"gzip;q=-0.1", false},
+		{"br, *;q=0.3", true},
+		{"identity;q=0, *;q=0.5", true},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Accept-Encoding", tc.header)
+		if got := acceptsGzip(req); got != tc.want {
+			t.Fatalf("acceptsGzip(%q) = %v, want %v", tc.header, got, tc.want)
+		}
+	}
+	// Multiple Accept-Encoding headers must be combined before applying precedence.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Add("Accept-Encoding", "*;q=1")
+	req.Header.Add("Accept-Encoding", "gzip;q=0")
+	if acceptsGzip(req) {
+		t.Fatal("explicit gzip;q=0 in a second header must override earlier *;q=1")
+	}
+}
+
+func TestRateLimiterMemoryBoundedUnderKeyChurn(t *testing.T) {
+	srv := &Server{limits: map[string]*rateWindow{}, loginFails: map[string][]time.Time{}}
+	for i := 0; i < 20000; i++ {
+		key := "public:198.51.100." + strconv.Itoa(i%256) + ":" + strconv.Itoa(i)
+		_ = srv.allowRate(key, 10, time.Minute)
+		srv.recordLoginFailure(key)
+	}
+	if len(srv.limits) > maxRateWindows {
+		t.Fatalf("rate window map exceeded hard bound: %d > %d", len(srv.limits), maxRateWindows)
+	}
+	if len(srv.loginFails) > 2048 {
+		t.Fatalf("login failure map exceeded hard bound: %d > 2048", len(srv.loginFails))
+	}
+}
+
+func TestGuardResetAndRearmUseCurrentBillingMonth(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("multi")
+	res := te.createAccount([]string{"i-test-1"})
+	if res.Code != http.StatusCreated {
+		t.Fatalf("create account: %d %s", res.Code, res.Body.String())
+	}
+	body := decodeBody(t, res)
+	poolID := int64(body["pool_id"].(float64))
+	ctx := context.Background()
+
+	nowB := time.Now().In(domain.BillingZone)
+	curMonth := nowB.Format("2006-01")
+	prevMonth := time.Date(nowB.Year(), nowB.Month(), 1, 0, 0, 0, 0, domain.BillingZone).AddDate(0, -1, 0).Format("2006-01")
+	// Pool runtime still carries the previous month's sample (e.g. monitor failing
+	// across midnight), while an active latch exists for the current month.
+	if err := te.st.SavePoolSample(ctx, poolID, prevMonth, 19.5, 97.5, time.Now(), map[string]float64{}, "auto"); err != nil {
+		t.Fatalf("save pool sample: %v", err)
+	}
+	if _, _, err := te.st.CreateLatch(ctx, poolID, curMonth, 19.5); err != nil {
+		t.Fatalf("create latch: %v", err)
+	}
+
+	path := "/api/v1/pools/" + strconv.FormatInt(poolID, 10) + "/guard/"
+	res = te.do(http.MethodPost, path+"reset", map[string]any{"override_month": true}, true, true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("reset for current month failed when rt.BillingMonth is previous month: %d %s", res.Code, res.Body.String())
+	}
+	latch, ok, _ := te.st.GetLatch(ctx, poolID, curMonth)
+	if !ok || latch.State != domain.LatchOverridden {
+		t.Fatalf("current month latch should be overridden, got %#v", latch)
+	}
+
+	res = te.do(http.MethodPost, path+"rearm", nil, true, true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("rearm failed: %d %s", res.Code, res.Body.String())
+	}
+	latch, ok, _ = te.st.GetLatch(ctx, poolID, curMonth)
+	if !ok || latch.State != domain.LatchResolved {
+		t.Fatalf("current month latch should be resolved after rearm, got %#v", latch)
+	}
+}
+
+func TestBillingConditionalGETReturns304WhenUnchanged(t *testing.T) {
+	te := newTestEnv(t)
+	te.setup("multi")
+	res := te.createAccount([]string{"i-test-1"})
+	if res.Code != http.StatusCreated {
+		t.Fatalf("create account: %d %s", res.Code, res.Body.String())
+	}
+	accID := int64(decodeBody(t, res)["account_id"].(float64))
+
+	first := te.do(http.MethodGet, "/api/v1/billing", nil, true, false)
+	if first.Code != http.StatusOK {
+		t.Fatalf("billing status=%d", first.Code)
+	}
+	etag := first.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("billing response missing ETag")
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/billing", nil)
+	req.RemoteAddr = "192.0.2.10:12345"
+	req.Header.Set("If-None-Match", etag)
+	for _, c := range te.cookies {
+		req.AddCookie(c)
+	}
+	rec := httptest.NewRecorder()
+	te.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 for unchanged billing data, got %d", rec.Code)
+	}
+
+	// A persisted billing error changes the payload and must invalidate the ETag.
+	if err := te.st.SaveBillingError(context.Background(), accID, "balance", "", "insufficient balance api quota"); err != nil {
+		t.Fatalf("save billing error: %v", err)
+	}
+	changed := httptest.NewRequest(http.MethodGet, "/api/v1/billing", nil)
+	changed.RemoteAddr = "192.0.2.10:12345"
+	changed.Header.Set("If-None-Match", etag)
+	for _, c := range te.cookies {
+		changed.AddCookie(c)
+	}
+	rec2 := httptest.NewRecorder()
+	te.handler.ServeHTTP(rec2, changed)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "insufficient balance api quota") {
+		t.Fatalf("expected updated billing payload after error state change, got %d %s", rec2.Code, rec2.Body.String())
+	}
+}
+
+type blockingVerifyProvider struct {
+	*testProvider
+	mu      sync.Mutex
+	block   bool
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *blockingVerifyProvider) GetInstances(ctx context.Context, cred aliyun.Credentials, region string, ids []string) ([]aliyun.InstanceInfo, error) {
+	p.mu.Lock()
+	block := p.block
+	p.mu.Unlock()
+	if block {
+		p.once.Do(func() { close(p.entered) })
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return p.testProvider.GetInstances(ctx, cred, region, ids)
+}
+
+func TestAddInstanceVerifyDoesNotHoldResourceMu(t *testing.T) {
+	te := newTestEnv(t)
+	bp := &blockingVerifyProvider{
+		testProvider: te.prov,
+		entered:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	eng := engine.New(te.st, bp, nil, logger, 1)
+	assets := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}}
+	te.handler = New(te.st, eng, bp, assets, logger, Config{}).Handler()
+
+	te.setup("multi")
+	res := te.createAccount([]string{"i-test-1"})
+	if res.Code != http.StatusCreated {
+		t.Fatalf("create account: %d %s", res.Code, res.Body.String())
+	}
+	poolID := int64(decodeBody(t, res)["pool_id"].(float64))
+
+	bp.mu.Lock()
+	bp.block = true
+	bp.mu.Unlock()
+
+	// Build requests without mutating shared te.cookies from concurrent goroutines.
+	send := func(method, path string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		req.RemoteAddr = "192.0.2.10:12345"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", te.csrf)
+		for _, c := range te.cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		te.handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	addDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		addDone <- send(http.MethodPost, "/api/v1/pools/"+strconv.FormatInt(poolID, 10)+"/instances", map[string]any{
+			"region_id": "cn-hangzhou", "instance_id": "i-test-2", "guard_auto_stop": true,
+		})
+	}()
+
+	select {
+	case <-bp.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("addInstance did not reach Aliyun verification")
+	}
+
+	pauseDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		pauseDone <- send(http.MethodPost, "/api/v1/pools/"+strconv.FormatInt(poolID, 10)+"/guard/pause", nil)
+	}()
+
+	select {
+	case pauseRes := <-pauseDone:
+		if pauseRes.Code != http.StatusOK {
+			t.Fatalf("pause while VerifyInstances in flight returned %d: %s", pauseRes.Code, pauseRes.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		close(bp.release)
+		t.Fatal("guard pause was blocked by resourceMu during slow Aliyun verification")
+	}
+
+	close(bp.release)
+	select {
+	case addRes := <-addDone:
+		if addRes.Code != http.StatusCreated {
+			t.Fatalf("addInstance failed: %d %s", addRes.Code, addRes.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("addInstance did not finish after releasing verification")
 	}
 }
 

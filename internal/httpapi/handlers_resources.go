@@ -332,26 +332,29 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", "单个账号最多选择 200 个实例")
 		return
 	}
-	s.resourceMu.Lock()
-	defer s.resourceMu.Unlock()
-	settings, err := s.store.GetSettings(r.Context())
-	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "settings_failed", "读取设置失败")
-		return
-	}
-	pools, instancesCount, err := s.store.CountActiveInstances(r.Context())
-	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "internal_error", "读取配置失败")
-		return
-	}
-	if settings.PanelMode == domain.PanelSingle {
-		if pools > 0 || instancesCount > 0 {
-			writeError(w, r, http.StatusConflict, "single_mode_violation", "单机模式只能管理 1 个账号、1 个流量池和 1 个实例，请先删除现有配置或切换到多机模式")
+	// Optimistic single-mode pre-check before any network call; re-checked under
+	// resourceMu right before persistence. Slow Aliyun verification must not hold
+	// resourceMu and block guard pause / threshold edits / settings updates.
+	{
+		settings, err := s.store.GetSettings(r.Context())
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, "settings_failed", "读取设置失败")
 			return
 		}
-		if len(req.Instances) != 1 {
-			writeError(w, r, http.StatusBadRequest, "single_mode_violation", "单机模式只能选择 1 个主实例")
+		pools, instancesCount, err := s.store.CountActiveInstances(r.Context())
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, "internal_error", "读取配置失败")
 			return
+		}
+		if settings.PanelMode == domain.PanelSingle {
+			if pools > 0 || instancesCount > 0 {
+				writeError(w, r, http.StatusConflict, "single_mode_violation", "单机模式只能管理 1 个账号、1 个流量池和 1 个实例，请先删除现有配置或切换到多机模式")
+				return
+			}
+			if len(req.Instances) != 1 {
+				writeError(w, r, http.StatusBadRequest, "single_mode_violation", "单机模式只能选择 1 个主实例")
+				return
+			}
 		}
 	}
 	scope := aliyun.TrafficClass(req.RegionID)
@@ -375,7 +378,7 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 	if stop <= 0 {
 		stop = quota * 0.9
 	}
-	if err = validatePoolThresholds(quota, warning, stop); err != nil {
+	if err := validatePoolThresholds(quota, warning, stop); err != nil {
 		writeError(w, r, http.StatusBadRequest, "invalid_thresholds", err.Error())
 		return
 	}
@@ -412,6 +415,29 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 	infoByID := map[string]aliyun.InstanceInfo{}
 	for _, info := range infos {
 		infoByID[info.InstanceID] = info
+	}
+
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
+	settings, err := s.store.GetSettings(r.Context())
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "settings_failed", "读取设置失败")
+		return
+	}
+	pools, instancesCount, err := s.store.CountActiveInstances(r.Context())
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "internal_error", "读取配置失败")
+		return
+	}
+	if settings.PanelMode == domain.PanelSingle {
+		if pools > 0 || instancesCount > 0 {
+			writeError(w, r, http.StatusConflict, "single_mode_violation", "单机模式只能管理 1 个账号、1 个流量池和 1 个实例，请先删除现有配置或切换到多机模式")
+			return
+		}
+		if len(req.Instances) != 1 {
+			writeError(w, r, http.StatusBadRequest, "single_mode_violation", "单机模式只能选择 1 个主实例")
+			return
+		}
 	}
 	now := time.Now().UTC()
 	acc, err := s.store.CreateAccount(r.Context(), req.SiteType, req.Name, req.AccessKeyID, req.AccessKeySecret)
@@ -452,11 +478,13 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 			if name == "" {
 				name = cloudID
 			}
-			if tooLong(name, maxLabelLength) {
-				name = truncateLabel(name, maxLabelLength)
-			}
 		}
-		if tooLong(name, maxLabelLength) || tooLong(strings.TrimSpace(input.PublicAlias), maxLabelLength) {
+		// Aliyun allows instance names up to 128 characters; panel labels cap at
+		// 100. Truncate default/instance names instead of rejecting valid ECS.
+		if tooLong(name, maxLabelLength) {
+			name = truncateLabel(name, maxLabelLength)
+		}
+		if tooLong(strings.TrimSpace(input.PublicAlias), maxLabelLength) {
 			cleanup()
 			writeError(w, r, http.StatusBadRequest, "invalid_request", fmt.Sprintf("实例 %s 的名称或公开别名过长", cloudID))
 			return
@@ -704,6 +732,9 @@ func (s *Server) createPool(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusInternalServerError, "pool_create_failed", "创建流量池失败")
 		return
 	}
+	// Fetch traffic right away so the new pool does not sit with empty runtime
+	// until the next scheduled tick happens to pick it up.
+	_, _ = s.engine.EnqueuePoolRefresh(r.Context(), pool.ID)
 	s.audit(r, "admin", "pool_created", "pool", pool.ID, fmt.Sprintf("为云账号 %s 创建流量池 %s（%s）", acc.Name, pool.Name, scopeLabel(pool.Scope)))
 	writeJSON(w, r, http.StatusCreated, map[string]any{"success": true, "pool_id": pool.ID})
 }
@@ -881,10 +912,9 @@ func (s *Server) guardAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rt, _, _ := s.store.GetPoolRuntime(r.Context(), pool.ID)
-		month := rt.BillingMonth
-		if month == "" {
-			month = time.Now().In(domain.BillingZone).Format("2006-01")
-		}
+		// Latch state is always shown for the current calendar billing month;
+		// rt.BillingMonth may still point to an older month before a fresh sample.
+		month := time.Now().In(domain.BillingZone).Format("2006-01")
 		latch, has, _ := s.store.GetLatch(r.Context(), pool.ID, month)
 		if !has || latch.State != domain.LatchActive {
 			writeError(w, r, http.StatusConflict, "no_active_latch", "当前没有生效的熔断锁存")
@@ -913,11 +943,7 @@ func (s *Server) guardAction(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, "admin", "guard_reset", "pool", pool.ID, fmt.Sprintf("解除熔断 %s（%s）", pool.Name, by))
 		writeJSON(w, r, http.StatusOK, map[string]any{"success": true, "state": state})
 	case "rearm":
-		rt, _, _ := s.store.GetPoolRuntime(r.Context(), pool.ID)
-		month := rt.BillingMonth
-		if month == "" {
-			month = time.Now().In(domain.BillingZone).Format("2006-01")
-		}
+		month := time.Now().In(domain.BillingZone).Format("2006-01")
 		latch, has, _ := s.store.GetLatch(r.Context(), pool.ID, month)
 		if !has || latch.State != domain.LatchOverridden {
 			writeError(w, r, http.StatusConflict, "no_active_override", "当前没有可重新布防的临时放行")
@@ -947,28 +973,10 @@ func (s *Server) addInstance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_id", "流量池 ID 无效")
 		return
 	}
-	s.resourceMu.Lock()
-	defer s.resourceMu.Unlock()
 	pool, err := s.store.GetPool(r.Context(), poolID)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "not_found", "流量池不存在")
 		return
-	}
-	settings, err := s.store.GetSettings(r.Context())
-	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "settings_failed", "读取设置失败")
-		return
-	}
-	if settings.PanelMode == domain.PanelSingle {
-		existing, listErr := s.store.ListInstances(r.Context())
-		if listErr != nil {
-			writeError(w, r, http.StatusInternalServerError, "internal_error", "读取实例失败")
-			return
-		}
-		if len(existing) > 0 {
-			writeError(w, r, http.StatusConflict, "single_mode_violation", "单机模式只能有 1 个实例，请先切换到多机模式")
-			return
-		}
 	}
 	var req struct {
 		RegionID         string `json:"region_id"`
@@ -1034,11 +1042,11 @@ func (s *Server) addInstance(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		name = info.Name
-		if tooLong(name, maxLabelLength) {
-			name = truncateLabel(name, maxLabelLength)
-		}
 	}
-	if tooLong(name, maxLabelLength) || tooLong(strings.TrimSpace(req.PublicAlias), maxLabelLength) {
+	if tooLong(name, maxLabelLength) {
+		name = truncateLabel(name, maxLabelLength)
+	}
+	if tooLong(strings.TrimSpace(req.PublicAlias), maxLabelLength) {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", "实例名称或公开别名不能超过 100 个字符")
 		return
 	}
@@ -1064,6 +1072,32 @@ func (s *Server) addInstance(w http.ResponseWriter, r *http.Request) {
 	if err = engine.ValidateSchedule(inst); err != nil {
 		writeError(w, r, http.StatusBadRequest, "invalid_schedule", err.Error())
 		return
+	}
+
+	// Re-check mutable state under resourceMu only for the short DB transaction;
+	// the slow Aliyun verification above deliberately runs outside this lock.
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
+	pool, err = s.store.GetPool(r.Context(), poolID)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "not_found", "流量池不存在")
+		return
+	}
+	settings, err := s.store.GetSettings(r.Context())
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "settings_failed", "读取设置失败")
+		return
+	}
+	if settings.PanelMode == domain.PanelSingle {
+		existing, listErr := s.store.ListInstances(r.Context())
+		if listErr != nil {
+			writeError(w, r, http.StatusInternalServerError, "internal_error", "读取实例失败")
+			return
+		}
+		if len(existing) > 0 {
+			writeError(w, r, http.StatusConflict, "single_mode_violation", "单机模式只能有 1 个实例，请先切换到多机模式")
+			return
+		}
 	}
 	created, err := s.store.CreateInstance(r.Context(), inst)
 	if err != nil {
@@ -1184,7 +1218,56 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_schedule", err.Error())
 		return
 	}
-	if err = s.store.UpdateInstance(r.Context(), inst); err != nil {
+	patch := store.InstancePatch{}
+	if req.Name != nil {
+		v := inst.Name
+		patch.Name = &v
+	}
+	if req.PublicAlias != nil {
+		v := inst.PublicAlias
+		patch.PublicAlias = &v
+	}
+	if req.DisplayOrder != nil {
+		v := inst.DisplayOrder
+		patch.DisplayOrder = &v
+	}
+	if req.StopMode != nil {
+		v := inst.StopMode
+		patch.StopMode = &v
+	}
+	if req.GuardAutoStop != nil {
+		v := inst.GuardAutoStop
+		patch.GuardAutoStop = &v
+	}
+	if req.KeepAliveEnabled != nil {
+		v := inst.KeepAliveEnabled
+		patch.KeepAliveEnabled = &v
+	}
+	if req.ScheduleEnabled != nil {
+		v := inst.ScheduleEnabled
+		patch.ScheduleEnabled = &v
+	}
+	if req.ScheduleMode != nil {
+		v := inst.ScheduleMode
+		patch.ScheduleMode = &v
+	}
+	if req.StartTime != nil {
+		v := inst.StartTime
+		patch.StartTime = &v
+	}
+	if req.StopTime != nil {
+		v := inst.StopTime
+		patch.StopTime = &v
+	}
+	if req.StartCron != nil {
+		v := inst.StartCron
+		patch.StartCron = &v
+	}
+	if req.StopCron != nil {
+		v := inst.StopCron
+		patch.StopCron = &v
+	}
+	if err = s.store.UpdateInstancePatch(r.Context(), inst.ID, patch); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, r, http.StatusNotFound, "not_found", "实例不存在")
 			return
@@ -1322,7 +1405,9 @@ func (s *Server) refreshBilling(w http.ResponseWriter, r *http.Request) {
 	}
 	jobs, err := s.engine.EnqueueBillingRefresh(r.Context(), req.AccountID)
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "enqueue_failed", "创建账单刷新任务失败")
+		if !mapActionError(w, r, err) {
+			writeError(w, r, http.StatusInternalServerError, "enqueue_failed", "创建账单刷新任务失败")
+		}
 		return
 	}
 	s.audit(r, "admin", "billing_refresh", "billing", req.AccountID, fmt.Sprintf("请求刷新账单，加入 %d 个任务", len(jobs)))

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +12,325 @@ import (
 
 	"cdtguard/internal/domain"
 )
+
+func TestSavePoolSampleKeepsLatestAttemptTime(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	acc, err := st.CreateAccount(ctx, domain.SiteChina, "acc", "AK-attempt", "SECRET")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	pool, err := st.CreatePool(ctx, domain.TrafficPool{AccountID: acc.ID, Scope: domain.ScopeChina, Name: "p", QuotaGB: 20, WarningGB: 16, StopGB: 18, GuardMode: domain.GuardModeStop})
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	if err = st.MarkPoolAttempt(ctx, pool.ID, now); err != nil {
+		t.Fatalf("mark attempt: %v", err)
+	}
+	// A cached traffic response can carry a fetchedAt older than the attempt.
+	if err = st.SavePoolSample(ctx, pool.ID, "2026-12", 5, 25, now.Add(-30*time.Second), map[string]float64{}, "auto"); err != nil {
+		t.Fatalf("sample: %v", err)
+	}
+	rt, ok, err := st.GetPoolRuntime(ctx, pool.ID)
+	if err != nil || !ok {
+		t.Fatalf("runtime: ok=%v err=%v", ok, err)
+	}
+	if rt.LastAttemptAt == nil || !rt.LastAttemptAt.Equal(now) {
+		t.Fatalf("last_attempt_at regressed: got %v want %v", rt.LastAttemptAt, now)
+	}
+}
+
+func TestBuildBillingViewGeneratedAtUsesPersistedTimestamps(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	acc, err := st.CreateAccount(ctx, domain.SiteChina, "acc", "AK-bill-ts", "SECRET")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	t1 := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	t2 := t1.Add(5 * time.Minute)
+	if err = st.SaveBillingSuccess(ctx, acc.ID, "balance", "", map[string]any{"amount": 10.5, "currency": "CNY"}, t1); err != nil {
+		t.Fatalf("save balance: %v", err)
+	}
+	if err = st.SaveBillingSuccess(ctx, acc.ID, "cdt_bill", "2026-12", map[string]any{"total": 3.25, "currency": "CNY"}, t2); err != nil {
+		t.Fatalf("save cdt: %v", err)
+	}
+	v1, err := st.BuildBillingView(ctx, t1)
+	if err != nil {
+		t.Fatalf("view1: %v", err)
+	}
+	v2, err := st.BuildBillingView(ctx, t2.Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("view2: %v", err)
+	}
+	if !v1.GeneratedAt.Equal(t2) || !v1.GeneratedAt.Equal(v2.GeneratedAt) {
+		t.Fatalf("GeneratedAt must equal latest persisted timestamp (%v), got %v and %v", t2, v1.GeneratedAt, v2.GeneratedAt)
+	}
+}
+
+func TestPragmasPersistAcrossConnectionReplacement(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "space dir 数据")
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store with spaced unicode path: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// Force database/sql to discard the startup connection and open a brand-new
+	// connection (equivalent to replacement after a query interrupt).
+	st.DB().SetConnMaxLifetime(time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+
+	var fk, bt, syncMode int
+	if err = st.WithTx(ctx, func(tx *sql.Tx) error {
+		if e := tx.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&fk); e != nil {
+			return e
+		}
+		if e := tx.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&bt); e != nil {
+			return e
+		}
+		return tx.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&syncMode)
+	}); err != nil {
+		t.Fatalf("read pragmas: %v", err)
+	}
+	if fk != 1 || bt != 5000 || syncMode != 1 {
+		t.Fatalf("pragmas lost on new connection: foreign_keys=%d (want 1), busy_timeout=%d (want 5000), synchronous=%d (want 1)", fk, bt, syncMode)
+	}
+}
+
+func TestWithTxRollsBackOnPanicReleasesConnection(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("expected inner panic")
+			}
+		}()
+		_ = st.WithTx(context.Background(), func(tx *sql.Tx) error {
+			if _, e := tx.ExecContext(context.Background(), `INSERT INTO settings(key,value) VALUES('panic_key','1')`); e != nil {
+				return e
+			}
+			panic("simulated closure panic")
+		})
+	}()
+
+	// Without rollback-on-panic, the only SQLite connection is leaked and this
+	// next statement blocks forever. Give it a hard deadline.
+	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err = st.DB().ExecContext(wctx, `INSERT INTO settings(key,value) VALUES('after_panic','1')`); err != nil {
+		t.Fatalf("database unusable after WithTx panic: %v", err)
+	}
+	var cnt int
+	if err = st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM settings WHERE key='panic_key'`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("panicked transaction was not rolled back: count=%d err=%v", cnt, err)
+	}
+}
+
+func TestUpdateInstancePatchKeepsDisjointConcurrentFields(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	acc, _ := st.CreateAccount(ctx, domain.SiteChina, "acc", "AK-patch", "SEC")
+	pool, _ := st.CreatePool(ctx, domain.TrafficPool{AccountID: acc.ID, Scope: domain.ScopeChina, Name: "p", QuotaGB: 20, WarningGB: 16, StopGB: 18, GuardMode: domain.GuardModeStop})
+	inst, err := st.CreateInstance(ctx, domain.Instance{PoolID: pool.ID, RegionID: "cn-hangzhou", InstanceID: "i-1", Name: "keep-name", StopMode: domain.StopModeCharging, ScheduleMode: domain.ScheduleSimple, StartTime: "08:00", StopTime: "23:30", GuardAutoStop: true})
+	if err != nil {
+		t.Fatalf("create instance: %v", err)
+	}
+	sm := domain.StopModeStopCharging
+	if err = st.UpdateInstancePatch(ctx, inst.ID, InstancePatch{StopMode: &sm}); err != nil {
+		t.Fatalf("patch stop_mode: %v", err)
+	}
+	stTime := "22:15"
+	if err = st.UpdateInstancePatch(ctx, inst.ID, InstancePatch{StopTime: &stTime}); err != nil {
+		t.Fatalf("patch stop_time: %v", err)
+	}
+	got, err := st.GetInstance(ctx, inst.ID)
+	if err != nil {
+		t.Fatalf("get instance: %v", err)
+	}
+	if got.StopMode != domain.StopModeStopCharging || got.StopTime != "22:15" || got.Name != "keep-name" || got.StartTime != "08:00" {
+		t.Fatalf("patch clobbered unrelated fields: %#v", got)
+	}
+}
+
+func TestSaveInstanceRuntimePreservesKeepAliveColumns(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	acc, _ := st.CreateAccount(ctx, domain.SiteChina, "acc", "AK-ka", "SEC")
+	pool, _ := st.CreatePool(ctx, domain.TrafficPool{AccountID: acc.ID, Scope: domain.ScopeChina, Name: "p", QuotaGB: 20, WarningGB: 16, StopGB: 18, GuardMode: domain.GuardModeStop})
+	inst, _ := st.CreateInstance(ctx, domain.Instance{PoolID: pool.ID, RegionID: "cn-hangzhou", InstanceID: "i-ka", Name: "ka", StopMode: domain.StopModeCharging, GuardAutoStop: true})
+	_ = st.SaveInstanceRuntime(ctx, domain.InstanceRuntime{InstanceID: inst.ID, Status: domain.StatusStopped})
+
+	// Simulate slow status refresh holding stale rt with failures=4, then admin
+	// disabling keepalive which resets state to 0, then stale Save completing.
+	future := time.Now().Add(30 * time.Minute)
+	staleRT := domain.InstanceRuntime{InstanceID: inst.ID, Status: domain.StatusStopped, KeepAliveFailures: 4, KeepAliveNextAt: &future}
+	if err = st.UpdateKeepAliveState(ctx, inst.ID, 0, nil); err != nil {
+		t.Fatalf("reset keepalive: %v", err)
+	}
+	if err = st.SaveInstanceRuntime(ctx, staleRT); err != nil {
+		t.Fatalf("save stale runtime: %v", err)
+	}
+	got, _, err := st.GetInstanceRuntime(ctx, inst.ID)
+	if err != nil {
+		t.Fatalf("get runtime: %v", err)
+	}
+	if got.KeepAliveFailures != 0 || got.KeepAliveNextAt != nil {
+		t.Fatalf("SaveInstanceRuntime clobbered concurrent keepalive reset: %#v", got)
+	}
+}
+
+func TestAccountHealthFailureKeepsVerifiedAt(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	acc, _ := st.CreateAccount(ctx, domain.SiteChina, "acc", "AK-health", "SEC")
+	t1 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	_ = st.UpdateAccountHealth(ctx, acc.ID, &t1, "")
+	_ = st.UpdateAccountHealth(ctx, acc.ID, nil, "pool A fetch failed")
+	got, err := st.GetAccount(ctx, acc.ID)
+	if err != nil {
+		t.Fatalf("get account: %v", err)
+	}
+	if got.VerifiedAt == nil || got.VerifiedAt.Unix() != t1.Unix() || got.LastError != "pool A fetch failed" {
+		t.Fatalf("verified_at regressed or error missing: verifiedAt=%v lastErr=%q", got.VerifiedAt, got.LastError)
+	}
+}
+
+func TestMonthHistoryDoesNotAppendDuplicateSameHourTail(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	acc, _ := st.CreateAccount(ctx, domain.SiteChina, "acc", "AK-hist2", "SEC")
+	pool, _ := st.CreatePool(ctx, domain.TrafficPool{AccountID: acc.ID, Scope: domain.ScopeChina, Name: "p", QuotaGB: 20, WarningGB: 16, StopGB: 18, GuardMode: domain.GuardModeStop})
+	// Non-exact-hour sample: hourly bucket 11:00 IS written by SavePoolSample.
+	fetched := time.Date(2026, 12, 19, 11, 23, 45, 0, time.UTC)
+	if err = st.SavePoolSample(ctx, pool.ID, "2026-12", 10, 50, fetched, map[string]float64{}, "auto"); err != nil {
+		t.Fatalf("sample: %v", err)
+	}
+	hist, err := st.GetHistory(ctx, pool.ID, "month", time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	if len(hist.Points) != 1 || hist.Points[0].At.Minute() != 0 || hist.Points[0].At.Hour() != 11 {
+		t.Fatalf("expected only hourly bucket point, got %#v", hist.Points)
+	}
+}
+
+func TestSessionsBoundToPasswordHashWithAtomicInsert(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	if err = st.Initialize(ctx, "InitialPass123!", domain.DefaultSettings()); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	passHash, ok, err := st.VerifyAdminPasswordHash(ctx, "InitialPass123!")
+	if err != nil || !ok || passHash == "" {
+		t.Fatalf("verify hash failed: ok=%v err=%v", ok, err)
+	}
+	created, err := st.CreateSession(ctx, passHash, "th-old", "csrf-old", "127.0.0.1", "ua", time.Hour)
+	if err != nil || !created {
+		t.Fatalf("create session: created=%v err=%v", created, err)
+	}
+	if _, valid, _ := st.ValidateSession(ctx, "th-old"); !valid {
+		t.Fatal("session should be valid before password change")
+	}
+
+	if err = st.UpdateAdminPassword(ctx, "InitialPass123!", "NewPass123!"); err != nil {
+		t.Fatalf("update password: %v", err)
+	}
+	// Even if an in-flight login inserted a session AFTER password change, its
+	// recorded hash no longer matches current password hash -> invalid.
+	created, err = st.CreateSession(ctx, passHash, "th-stale-insert", "csrf-s", "127.0.0.1", "ua", time.Hour)
+	if err != nil {
+		t.Fatalf("stale create err: %v", err)
+	}
+	if created {
+		t.Fatal("CreateSession with old expected hash must not insert after password changed")
+	}
+	for _, th := range []string{"th-old", "th-stale-insert"} {
+		if _, valid, _ := st.ValidateSession(ctx, th); valid {
+			t.Fatalf("session %s survived password change", th)
+		}
+	}
+
+	newHash, ok, _ := st.VerifyAdminPasswordHash(ctx, "NewPass123!")
+	created, err = st.CreateSession(ctx, newHash, "th-new", "csrf-new", "127.0.0.1", "ua", time.Hour)
+	if err != nil || !created {
+		t.Fatalf("new session insert failed: created=%v err=%v", created, err)
+	}
+	if _, valid, _ := st.ValidateSession(ctx, "th-new"); !valid {
+		t.Fatal("new password session should be valid")
+	}
+}
+
+func TestMigrateAddsSessionPasswordHashToLegacyDB(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	if err = st.Initialize(ctx, "InitPass123!", domain.DefaultSettings()); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	// Simulate pre-upgrade table without password_hash and a legacy session row.
+	if _, err = st.DB().ExecContext(ctx, `ALTER TABLE sessions DROP COLUMN password_hash`); err != nil {
+		t.Fatalf("drop column: %v", err)
+	}
+	if _, err = st.DB().ExecContext(ctx, `INSERT INTO sessions(token_hash,csrf_hash,ip,user_agent,created_at,expires_at,last_seen_at) VALUES('legacy-t','legacy-c','127.0.0.1','ua',1,?,1)`, time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatalf("insert legacy session: %v", err)
+	}
+	if err = st.Migrate(ctx); err != nil {
+		t.Fatalf("migrate legacy schema: %v", err)
+	}
+	// Reopen via Open() too to verify startup Migrate path is idempotent.
+	if err = st.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer st2.Close()
+	if _, valid, err := st2.ValidateSession(ctx, "legacy-t"); err != nil || !valid {
+		t.Fatalf("backfilled legacy session should remain valid, valid=%v err=%v", valid, err)
+	}
+}
 
 func TestPruneRuntimeData(t *testing.T) {
 	st, err := Open(t.TempDir())

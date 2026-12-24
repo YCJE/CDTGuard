@@ -119,8 +119,11 @@ type ScheduledAction struct {
 	EventKey string
 }
 
-// dueScheduledAction returns the single scheduled action due for an instance in
-// the compensation window. A stop takes precedence when both are due.
+// dueScheduledAction returns the single most recent scheduled action due for an
+// instance within the compensation window. When start and stop both fall inside
+// the window, the later occurrence wins (for example stop 08:00 + start 08:05
+// recovered at 08:06 must start, not stop); ties at the same minute break in favor
+// of stop. Keying by the chosen occurrence's own cycle keeps compensation safe.
 func dueScheduledAction(inst domain.Instance, now time.Time, loc *time.Location) (ScheduledAction, bool) {
 	if !inst.ScheduleEnabled {
 		return ScheduledAction{}, false
@@ -130,40 +133,70 @@ func dueScheduledAction(inst domain.Instance, now time.Time, loc *time.Location)
 	if mode == "" {
 		mode = domain.ScheduleSimple
 	}
+	type candidate struct {
+		action     string
+		occurrence time.Time
+		due        bool
+	}
 	if mode == domain.ScheduleAdvanced {
-		type candidate struct {
-			expr   string
-			action string
+		candidates := []candidate{
+			{action: domain.ActionStop},
+			{action: domain.ActionStart},
 		}
-		// Stop takes precedence when both expressions fire in the same window.
-		for _, c := range []candidate{{inst.StopCron, domain.ActionStop}, {inst.StartCron, domain.ActionStart}} {
-			if strings.TrimSpace(c.expr) == "" {
+		expressions := []string{inst.StopCron, inst.StartCron}
+		best := -1
+		for i, expr := range expressions {
+			if strings.TrimSpace(expr) == "" {
 				continue
 			}
-			if occurrence, ok := scheduler.LastOccurrenceWithin(c.expr, local, scheduleCompensationWindow); ok {
-				return ScheduledAction{
-					Action:   c.action,
-					EventKey: fmt.Sprintf("cron:%d:%d:%s", inst.ID, occurrence.UTC().Unix(), c.action),
-				}, true
+			occ, ok := scheduler.LastOccurrenceWithin(expr, local, scheduleCompensationWindow)
+			if !ok {
+				continue
 			}
+			candidates[i].occurrence = occ
+			candidates[i].due = true
+			if best == -1 || occ.After(candidates[best].occurrence) ||
+				(occ.Equal(candidates[best].occurrence) && candidates[i].action == domain.ActionStop) {
+				best = i
+			}
+		}
+		if best >= 0 {
+			c := candidates[best]
+			return ScheduledAction{
+				Action:   c.action,
+				EventKey: fmt.Sprintf("cron:%d:%d:%s", inst.ID, c.occurrence.UTC().Unix(), c.action),
+			}, true
 		}
 		return ScheduledAction{}, false
 	}
-	if inst.StopTime != "" {
-		if occurrence, due := clockDueOccurrence(local, inst.StopTime, scheduleCompensationWindow); due {
-			return ScheduledAction{
-				Action:   domain.ActionStop,
-				EventKey: fmt.Sprintf("schedule:%d:%s:stop", inst.ID, simpleCycleDate(occurrence, inst.StartTime, inst.StopTime)),
-			}, true
+	candidates := []candidate{{action: domain.ActionStop}, {action: domain.ActionStart}}
+	times := []string{inst.StopTime, inst.StartTime}
+	best := -1
+	for i, value := range times {
+		if value == "" {
+			continue
+		}
+		occ, ok := clockDueOccurrence(local, value, scheduleCompensationWindow)
+		if !ok {
+			continue
+		}
+		candidates[i].occurrence = occ
+		candidates[i].due = true
+		if best == -1 || occ.After(candidates[best].occurrence) ||
+			(occ.Equal(candidates[best].occurrence) && candidates[i].action == domain.ActionStop) {
+			best = i
 		}
 	}
-	if inst.StartTime != "" {
-		if occurrence, due := clockDueOccurrence(local, inst.StartTime, scheduleCompensationWindow); due {
-			return ScheduledAction{
-				Action:   domain.ActionStart,
-				EventKey: fmt.Sprintf("schedule:%d:%s:start", inst.ID, simpleCycleDate(occurrence, inst.StartTime, inst.StopTime)),
-			}, true
+	if best >= 0 {
+		c := candidates[best]
+		action := "stop"
+		if c.action == domain.ActionStart {
+			action = "start"
 		}
+		return ScheduledAction{
+			Action:   c.action,
+			EventKey: fmt.Sprintf("schedule:%d:%s:%s", inst.ID, simpleCycleDate(c.occurrence, inst.StartTime, inst.StopTime), action),
+		}, true
 	}
 	return ScheduledAction{}, false
 }

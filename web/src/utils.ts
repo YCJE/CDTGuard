@@ -52,6 +52,10 @@ export function timeAgo(value?: string | null): string {
   return `${days} 天前`
 }
 
+export function shortenLabel(value: string, max = 100): string {
+  return Array.from(value).slice(0, max).join('')
+}
+
 export function scopeLabel(scope: Scope | string): string {
   return scope === 'china' ? '中国内地流量池' : '非中国内地流量池'
 }

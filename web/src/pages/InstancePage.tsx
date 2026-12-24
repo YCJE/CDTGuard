@@ -79,7 +79,7 @@ export function InstancePage() {
   const latched = pool.protection_status === 'latched'
   const transitioning = inst.status === 'Starting' || inst.status === 'Stopping'
 
-  const run = async (key: string, start: () => Promise<Job>, okMessage: string, after?: () => Promise<void>) => {
+  const run = async (key: string, start: () => Promise<Job>, okMessage: string, after?: () => Promise<void>): Promise<boolean> => {
     setBusy(key)
     try {
       const job = await start()
@@ -88,8 +88,10 @@ export function InstancePage() {
       toast(okMessage, 'success')
       await refreshOverview(true)
       await after?.()
+      return true
     } catch (err) {
       toast(errorMessage(err), 'error')
+      return false
     } finally {
       setBusy('')
     }
@@ -119,10 +121,11 @@ export function InstancePage() {
     if (!confirm) return
     setConfirmBusy(true)
     try {
+      let ok = true
       if (confirm.kind === 'stop') {
-        await run('stop', () => apiPost<Job>(`/api/v1/instances/${inst.id}/actions/stop`), '关机指令已发送')
+        ok = await run('stop', () => apiPost<Job>(`/api/v1/instances/${inst.id}/actions/stop`), '关机指令已发送')
       } else if (confirm.kind === 'stale-start') {
-        await run('start', () => apiPost<Job>(`/api/v1/instances/${inst.id}/actions/start`, { allow_stale: true }), '开机指令已发送')
+        ok = await run('start', () => apiPost<Job>(`/api/v1/instances/${inst.id}/actions/start`, { allow_stale: true }), '开机指令已发送')
       } else if (confirm.kind === 'delete') {
         await apiDelete(`/api/v1/instances/${inst.id}`)
         toast('实例已从面板移除，云上实例未受影响', 'success')
@@ -130,7 +133,7 @@ export function InstancePage() {
         navigate('/overview', { replace: true })
         return
       }
-      setConfirm(null)
+      if (ok) setConfirm(null)
     } catch (err) {
       toast(errorMessage(err), 'error')
     } finally {

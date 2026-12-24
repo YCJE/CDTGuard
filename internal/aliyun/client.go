@@ -233,14 +233,24 @@ func cloneMap(src map[string]float64) map[string]float64 {
 	return dst
 }
 
-func trafficByRegion(result map[string]any) (map[string]float64, error) {
-	items := asSlice(result["TrafficDetails"])
-	if len(items) == 0 {
-		if data, ok := result["Data"].(map[string]any); ok {
-			items = asSlice(data["TrafficDetails"])
+// trafficDetailsItems returns the TrafficDetails array and whether the field was
+// present as a list. An explicitly empty list ([]) is valid and means zero CDT
+// traffic so far this month; a missing or non-list field is a malformed response.
+func trafficDetailsItems(result map[string]any) ([]any, bool) {
+	if items := asSlice(result["TrafficDetails"]); items != nil {
+		return items, true
+	}
+	if data, ok := result["Data"].(map[string]any); ok {
+		if items := asSlice(data["TrafficDetails"]); items != nil {
+			return items, true
 		}
 	}
-	if len(items) == 0 {
+	return nil, false
+}
+
+func trafficByRegion(result map[string]any) (map[string]float64, error) {
+	items, ok := trafficDetailsItems(result)
+	if !ok {
 		return nil, errors.New("CDT response has no TrafficDetails")
 	}
 	byRegion := make(map[string]float64)
@@ -478,8 +488,9 @@ func (c *Client) ControlInstance(ctx context.Context, cred Credentials, region, 
 		return errors.New("invalid instance_id")
 	}
 	params := map[string]string{"RegionId": region, "InstanceId": instanceID}
+	actionLower := strings.ToLower(action)
 	apiAction := "StartInstance"
-	switch strings.ToLower(action) {
+	switch actionLower {
 	case "start":
 		apiAction = "StartInstance"
 	case "stop":
@@ -492,6 +503,30 @@ func (c *Client) ControlInstance(ctx context.Context, cred Credentials, region, 
 		return errors.New("action must be start or stop")
 	}
 	_, err := c.call(ctx, cred.AccessKeyID, cred.AccessKeySecret, region, "ecs."+region+".aliyuncs.com", "2014-05-26", apiAction, params)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	// StartInstance/StopInstance are state transitions, not idempotent reads: the
+	// first request may have reached Aliyun even though its response timed out,
+	// after which retries fail with status-conflict errors. Verify actual ECS
+	// status once before reporting failure and triggering false alerts/backoff.
+	vctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	infos, vErr := c.GetInstances(vctx, cred, region, []string{instanceID})
+	if vErr != nil {
+		return err
+	}
+	for _, info := range infos {
+		if info.InstanceID != instanceID {
+			continue
+		}
+		if actionLower == "start" && (info.Status == domain.StatusStarting || info.Status == domain.StatusRunning) {
+			return nil
+		}
+		if actionLower == "stop" && (info.Status == domain.StatusStopping || info.Status == domain.StatusStopped) {
+			return nil
+		}
+	}
 	return err
 }
 
@@ -850,13 +885,8 @@ func randomNonce() string {
 // ---------- JSON helpers ----------
 
 func hasTrafficDetails(result map[string]any) bool {
-	if len(asSlice(result["TrafficDetails"])) > 0 {
-		return true
-	}
-	if data, ok := result["Data"].(map[string]any); ok {
-		return len(asSlice(data["TrafficDetails"])) > 0
-	}
-	return false
+	_, ok := trafficDetailsItems(result)
+	return ok
 }
 
 func nestedSlice(value map[string]any, parents ...string) []any {

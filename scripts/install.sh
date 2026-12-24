@@ -252,10 +252,89 @@ config_get() {
     }' "$CONFIG_FILE" 2>/dev/null || true
 }
 
+# validate_safe_data_dir checks an absolute path is suitable for panel data and
+# safe to pass to chown/rm/tar without touching system directories or /home.
+validate_safe_data_dir() {
+  local p="$1"
+  [[ "$p" == /* && ${#p} -le 200 && "$p" != *[$' \t\r\n']* ]] || return 1
+  [[ "$p" != "/" ]] || return 1
+  case "/$p/" in *"/../"*) return 1 ;; esac
+  case "$p" in
+    /etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*|/boot|/dev|/proc|/sys|/var|/var/lib|/opt|/opt/cdt-guard|/opt/cdt-guard/*|/home|/home/*|/root|/root/*) return 1 ;;
+  esac
+  return 0
+}
+
+runtime_data_dir() {
+  local raw="" d=""
+  raw="$(config_get data_dir || true)"
+  if [[ -n "$raw" ]] && validate_safe_data_dir "$raw"; then
+    d="${raw%/}"
+    printf '%s' "$d"
+    return 0
+  fi
+  if [[ -n "$raw" ]]; then
+    warn "忽略 config.toml 中不安全或不受支持的 data_dir（$raw），使用默认 ${DATA_DIR}"
+  fi
+  printf '%s' "$DATA_DIR"
+}
+
+# disable_cert_renewal removes only certbot's renewal descriptor so timer runs stop
+# retrying HTTP-01 for domains no longer served, while keeping cert files on disk.
+disable_cert_renewal() {
+  local domain="${1:-}"
+  [[ -n "$domain" ]] || return 0
+  if [[ "$domain" =~ ^[a-z0-9][a-z0-9.-]{0,252}$ ]]; then
+    rm -f "/etc/letsencrypt/renewal/${domain}.conf" 2>/dev/null || true
+  fi
+}
+
+# purge_managed_certs deletes every cert lineage recorded by this installer.
+purge_managed_certs() {
+  [[ "$PURGE" -eq 1 ]] || return 0
+  command -v certbot >/dev/null 2>&1 || return 0
+  local names="" d=""
+  if [[ -f "${CONFIG_DIR}/domain" ]]; then
+    d="$(tr -d '[:space:]' < "${CONFIG_DIR}/domain" || true)"
+    [[ -n "$d" ]] && names="${d}"$'\n'
+  fi
+  if [[ -f "${CONFIG_DIR}/cert-names" ]]; then
+    names="${names}$(cat "${CONFIG_DIR}/cert-names" 2>/dev/null || true)"$'\n'
+  fi
+  local seen=" "
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    [[ "$d" =~ ^[a-z0-9][a-z0-9.-]{0,252}$ ]] || continue
+    case "$seen" in *" ${d} "*) continue ;; esac
+    seen="${seen}${d} "
+    certbot delete --cert-name "$d" --non-interactive >/dev/null 2>&1 || true
+  done <<< "$names"
+}
+
+read_existing_proxies() {
+  [[ -f "$CONFIG_FILE" ]] || return 0
+  awk '
+    /^[[:space:]]*trusted_proxies[[:space:]]*=/ { in_arr=1 }
+    in_arr==1 {
+      buf = buf " " $0
+      if ($0 ~ /\]/) { print buf; exit }
+    }
+  ' "$CONFIG_FILE" 2>/dev/null | awk '{
+    s=$0
+    while (match(s, /"[^"]*"/)) {
+      print substr(s, RSTART+1, RLENGTH-2)
+      s=substr(s, RSTART+RLENGTH)
+    }
+  }'
+}
+
 detect_nginx_site_paths() {
   if [[ -d /etc/nginx/sites-available && -d /etc/nginx/sites-enabled ]]; then
     NGINX_CONF="/etc/nginx/sites-available/cdt-guard.conf"
     NGINX_LINK="/etc/nginx/sites-enabled/cdt-guard.conf"
+  elif [[ -d /etc/nginx/http.d ]]; then
+    NGINX_CONF="/etc/nginx/http.d/cdt-guard.conf"
+    NGINX_LINK=""
   else
     NGINX_CONF="/etc/nginx/conf.d/cdt-guard.conf"
     NGINX_LINK=""
@@ -263,13 +342,14 @@ detect_nginx_site_paths() {
 }
 
 remove_nginx_site() {
-  local f
-  for f in /etc/nginx/sites-enabled/cdt-guard.conf /etc/nginx/sites-available/cdt-guard.conf /etc/nginx/conf.d/cdt-guard.conf; do
-    if [[ -L "$f" && ! -e "$f" ]]; then
-      rm -f "$f" 2>/dev/null || true
-      continue
-    fi
-    if [[ -f "$f" ]] && { grep -q "Managed by CDT Guard installer" "$f" 2>/dev/null || [[ -s "$DOMAIN_FILE" ]]; }; then
+  local f target
+  for f in /etc/nginx/sites-enabled/cdt-guard.conf /etc/nginx/sites-available/cdt-guard.conf /etc/nginx/conf.d/cdt-guard.conf /etc/nginx/http.d/cdt-guard.conf; do
+    if [[ -L "$f" ]]; then
+      target="$(readlink "$f" 2>/dev/null || true)"
+      case "$target" in
+        cdt-guard.conf|*/cdt-guard.conf) rm -f "$f" 2>/dev/null || true ;;
+      esac
+    elif [[ -f "$f" ]] && grep -q "Managed by CDT Guard installer" "$f" 2>/dev/null; then
       rm -f "$f" 2>/dev/null || true
     fi
   done
@@ -366,33 +446,70 @@ enable_selinux_proxy() {
   fi
 }
 
+# verify_acme_local confirms Nginx is actually serving our webroot challenge on
+# port 80 for this Host before certbot is called. Catches conflicting server_name
+# blocks or nginx.conf include layouts that never load our config file.
+verify_acme_local() {
+  local domain="$1" acme_dir="$2"
+  local token_dir="${acme_dir}/.well-known/acme-challenge"
+  local name="cdt-selftest-$$-${RANDOM}" expected="cdt-ok-${RANDOM}-$$" got="" _
+  mkdir -p "$token_dir" || return 1
+  printf '%s' "$expected" > "${token_dir}/${name}" || return 1
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    got="$(curl -fsS --noproxy '*' --max-time 5 -H "Host: ${domain}" "http://127.0.0.1/.well-known/acme-challenge/${name}" 2>/dev/null || true)"
+    if [[ "$got" == "$expected" ]]; then
+      rm -f "${token_dir}/${name}" 2>/dev/null || true
+      return 0
+    fi
+    sleep 1
+  done
+  rm -f "${token_dir}/${name}" 2>/dev/null || true
+  return 1
+}
+
+# verify_https_local confirms Nginx actually bound port 443 and serves a valid
+# certificate for the domain (nginx -t and async reload cannot prove bind success).
+verify_https_local() {
+  local domain="$1" code=""
+  local _i
+  for _i in 1 2 3 4 5 6 7 8 9 10; do
+    code="$(curl -sS -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 5 --resolve "${domain}:443:127.0.0.1" "https://${domain}/healthz" 2>/dev/null || true)"
+    if [[ "$code" == "200" ]]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
 install_nginx_certbot() {
-  if ! command -v nginx >/dev/null 2>&1 || ! command -v certbot >/dev/null 2>&1; then
-    log "正在安装 Nginx 与 Certbot ..."
+  if ! command -v nginx >/dev/null 2>&1 || ! command -v certbot >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+    log "正在安装 Nginx、Certbot 与 curl ..."
     if command -v apt-get >/dev/null 2>&1; then
       DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null || return 1
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx certbot >/dev/null || return 1
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx certbot curl >/dev/null || return 1
     elif command -v dnf >/dev/null 2>&1; then
-      if ! dnf install -y nginx certbot >/dev/null 2>&1; then
+      if ! dnf install -y nginx certbot curl >/dev/null 2>&1; then
         dnf install -y epel-release >/dev/null 2>&1 || true
-        dnf install -y nginx certbot >/dev/null || return 1
+        dnf install -y nginx certbot curl >/dev/null || return 1
       fi
     elif command -v yum >/dev/null 2>&1; then
-      if ! yum install -y nginx certbot >/dev/null 2>&1; then
+      if ! yum install -y nginx certbot curl >/dev/null 2>&1; then
         yum install -y epel-release >/dev/null 2>&1 || true
-        yum install -y nginx certbot >/dev/null || return 1
+        yum install -y nginx certbot curl >/dev/null || return 1
       fi
     elif command -v apk >/dev/null 2>&1; then
-      apk add --no-cache nginx certbot >/dev/null || return 1
+      apk add --no-cache nginx certbot curl >/dev/null || return 1
     elif command -v zypper >/dev/null 2>&1; then
-      zypper --non-interactive install -y nginx certbot >/dev/null || return 1
+      zypper --non-interactive install -y nginx certbot curl >/dev/null || return 1
     else
-      warn "未识别的包管理器，请手动安装 nginx 与 certbot"
+      warn "未识别的包管理器，请手动安装 nginx、certbot 与 curl"
       return 1
     fi
   fi
   command -v nginx >/dev/null 2>&1 || { warn "nginx 安装失败"; return 1; }
   command -v certbot >/dev/null 2>&1 || { warn "certbot 安装失败"; return 1; }
+  command -v curl >/dev/null 2>&1 || { warn "curl 安装失败"; return 1; }
   return 0
 }
 
@@ -440,11 +557,16 @@ EOF
     remove_nginx_site || true
     return 1
   fi
+  if ! verify_acme_local "$domain" "$acme"; then
+    warn "本机 Nginx ACME 自检失败：80 端口未返回挑战文件（可能存在同名 server_name 冲突、Nginx include 未加载本配置，或 80 端口被其他服务占用）。"
+    remove_nginx_site || true
+    return 1
+  fi
   if command -v getent >/dev/null 2>&1 && ! getent ahosts "$domain" >/dev/null 2>&1; then
     warn "域名 ${domain} 当前无法解析；请确认 DNS A/AAAA 记录已指向本机，否则证书申请可能失败。"
   fi
   log "正在通过 Let's Encrypt 申请证书（需要公网可访问本机 80 端口）..."
-  local -a certbot_args=(certonly --webroot -w "$acme" -d "$domain" --non-interactive --agree-tos --keep-until-expiring --expand)
+  local -a certbot_args=(certonly --webroot -w "$acme" -d "$domain" --cert-name "$domain" --non-interactive --agree-tos --keep-until-expiring --expand)
   if [[ -n "$email" ]]; then
     certbot_args+=(-m "$email" --no-eff-email)
   else
@@ -520,10 +642,20 @@ EOF
     remove_nginx_site || true
     return 1
   fi
+  if ! verify_https_local "$domain"; then
+    warn "Nginx HTTPS 自检未通过（443 端口未返回有效 TLS 响应，可能被其他进程占用或重载未生效）。"
+    remove_nginx_site || true
+    return 1
+  fi
   install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy || return 1
   cat > /etc/letsencrypt/renewal-hooks/deploy/cdt-guard-nginx.sh <<'EOF' || return 1
 #!/bin/sh
-systemctl reload nginx >/dev/null 2>&1 || nginx -s reload >/dev/null 2>&1 || true
+# Validate configuration first and propagate reload failures to certbot.
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nginx 2>/dev/null; then
+  nginx -t && systemctl reload nginx
+else
+  nginx -t && nginx -s reload
+fi
 EOF
   chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/cdt-guard-nginx.sh || return 1
   log "HTTPS 配置完成：https://${domain}"
@@ -533,9 +665,14 @@ EOF
 set_config_access() {
   local listen="$1" proxies_toml="$2" tmp="${CONFIG_FILE}.tmp.$$"
   if ! awk -v listen="$listen" -v proxies="$proxies_toml" '
-    BEGIN { fl=0; fp=0 }
+    BEGIN { fl=0; fp=0; skip_t=0 }
+    skip_t==1 { if ($0 ~ /\]/) skip_t=0; next }
     /^[[:space:]]*listen[[:space:]]*=/ && !fl { print "listen = \"" listen "\""; fl=1; next }
-    /^[[:space:]]*trusted_proxies[[:space:]]*=/ && !fp { print "trusted_proxies = " proxies; fp=1; next }
+    /^[[:space:]]*trusted_proxies[[:space:]]*=/ && !fp {
+      print "trusted_proxies = " proxies; fp=1
+      if ($0 !~ /\]/) skip_t=1
+      next
+    }
     { print }
     END {
       if (!fl) print "listen = \"" listen "\""
@@ -677,6 +814,9 @@ resolve_access_settings() {
     BACKEND_PORT="$LISTEN_PORT"
     EFFECTIVE_LISTEN="127.0.0.1:${BACKEND_PORT}"
     EFFECTIVE_PROXIES=()
+    while IFS= read -r p; do
+      [[ "$p" =~ ^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$ ]] && add_proxy_unique "$p"
+    done < <(read_existing_proxies)
     if [[ ${#TRUSTED_PROXIES[@]} -gt 0 ]]; then
       for p in "${TRUSTED_PROXIES[@]}"; do add_proxy_unique "$p"; done
     fi
@@ -720,6 +860,9 @@ resolve_access_settings() {
     parse_listen "$LISTEN" || die "监听地址格式无效: ${LISTEN}"
     EFFECTIVE_LISTEN="$LISTEN"
     EFFECTIVE_PROXIES=()
+    while IFS= read -r p; do
+      [[ "$p" =~ ^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$ ]] && add_proxy_unique "$p"
+    done < <(read_existing_proxies)
     if [[ ${#TRUSTED_PROXIES[@]} -gt 0 ]]; then
       for p in "${TRUSTED_PROXIES[@]}"; do add_proxy_unique "$p"; done
     fi
@@ -729,7 +872,10 @@ resolve_access_settings() {
 
 uninstall() {
   need_root
-  local domain=""
+  local custom_data_dir=""
+  if [[ -f "$CONFIG_FILE" ]]; then
+    custom_data_dir="$(config_get data_dir || true)"
+  fi
   log "正在停止并移除 ${SERVICE} ..."
   if command -v systemctl >/dev/null 2>&1; then
     systemctl stop "$SERVICE" >/dev/null 2>&1 || true
@@ -740,21 +886,19 @@ uninstall() {
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
   fi
-  if [[ -f "$DOMAIN_FILE" ]]; then
-    domain="$(tr -d '[:space:]' < "$DOMAIN_FILE" || true)"
-  fi
   rm -f /usr/local/bin/cdt-guard /usr/local/bin/cdt-guard-passwd /usr/local/bin/cdt-guard-setup-token /usr/local/bin/cdt-guard-menu || true
   remove_nginx_site || true
+  purge_managed_certs
   rm -f "$DOMAIN_FILE" || true
   rm -f /etc/letsencrypt/renewal-hooks/deploy/cdt-guard-nginx.sh || true
   rm -rf "$ACME_WEBROOT" || true
   rm -rf "$INSTALL_DIR" || true
   if [[ "$PURGE" -eq 1 ]]; then
     warn "purging data, configuration, backups and certificates (this cannot be undone)"
-    if [[ -n "$domain" ]] && command -v certbot >/dev/null 2>&1; then
-      certbot delete --cert-name "$domain" --non-interactive >/dev/null 2>&1 || true
-    fi
     rm -rf "$DATA_DIR" "$CONFIG_DIR" "$BACKUP_DIR" || true
+    if [[ -n "$custom_data_dir" && "$custom_data_dir" != "$DATA_DIR" ]] && validate_safe_data_dir "$custom_data_dir"; then
+      rm -rf "${custom_data_dir%/}" || true
+    fi
     if id -u "$SERVICE_USER" >/dev/null 2>&1; then userdel "$SERVICE_USER" >/dev/null 2>&1 || true; fi
     if getent group "$SERVICE_GROUP" >/dev/null 2>&1; then groupdel "$SERVICE_GROUP" >/dev/null 2>&1 || true; fi
     log "CDT Guard and its data, configuration and certificates were removed."
@@ -836,36 +980,99 @@ print_install_summary() {
 reconfigure_access_flow() {
   need_root
   [[ -x "$BIN" && -f "$CONFIG_FILE" ]] || die "未检测到已安装的 CDT Guard，请先执行安装"
-  local existing_domain="" current_listen="" proxies_toml=""
+  local existing_domain="" current_listen="" proxies_toml="" bk_dir=""
   if [[ -f "$DOMAIN_FILE" ]]; then
     existing_domain="$(tr -d '[:space:]' < "$DOMAIN_FILE" || true)"
   fi
   current_listen="$(config_get listen || true)"
   resolve_access_settings "$existing_domain" "$current_listen"
   proxies_toml="$(toml_array_for_effective)"
+
+  # Snapshot everything touched so a failed reconfigure restores prior access.
+  bk_dir="$(mktemp -d)" || return 1
+  if ! cp -p "$CONFIG_FILE" "${bk_dir}/config.toml"; then
+    rm -rf "$bk_dir"
+    return 1
+  fi
+  if [[ -f "$DOMAIN_FILE" ]]; then cp -p "$DOMAIN_FILE" "${bk_dir}/domain" || true; fi
+  NGINX_CONF=""; NGINX_LINK=""
+  detect_nginx_site_paths
+  local old_nginx_conf="$NGINX_CONF" old_nginx_link="$NGINX_LINK"
+  if [[ -n "$old_nginx_conf" && -f "$old_nginx_conf" ]]; then
+    cp -p "$old_nginx_conf" "${bk_dir}/nginx.conf" || true
+  fi
+  if [[ -n "$old_nginx_link" && -L "$old_nginx_link" ]]; then
+    touch "${bk_dir}/nginx.link" || true
+  fi
+
+  restore_reconfigure_backup() {
+    cp -p "${bk_dir}/config.toml" "$CONFIG_FILE" || true
+    if [[ -f "${bk_dir}/domain" ]]; then
+      cp -p "${bk_dir}/domain" "$DOMAIN_FILE" || true
+    else
+      rm -f "$DOMAIN_FILE" 2>/dev/null || true
+    fi
+    remove_nginx_site || true
+    if [[ -f "${bk_dir}/nginx.conf" && -n "$old_nginx_conf" ]]; then
+      install -d -m 0755 "$(dirname "$old_nginx_conf")" || true
+      cp -p "${bk_dir}/nginx.conf" "$old_nginx_conf" || true
+      if [[ -f "${bk_dir}/nginx.link" && -n "$old_nginx_link" ]]; then
+        install -d -m 0755 "$(dirname "$old_nginx_link")" || true
+        ln -sf "$old_nginx_conf" "$old_nginx_link" || true
+      fi
+      if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+        reload_nginx || true
+      fi
+    fi
+    restart_and_check || warn "回滚后健康检查未通过，请查看 journalctl -u ${SERVICE}"
+  }
+
   log "更新配置: listen=${EFFECTIVE_LISTEN}"
-  set_config_access "$EFFECTIVE_LISTEN" "$proxies_toml" || die "更新配置文件失败"
+  if ! set_config_access "$EFFECTIVE_LISTEN" "$proxies_toml"; then
+    warn "更新配置文件失败，正在恢复原配置"
+    cp -p "${bk_dir}/config.toml" "$CONFIG_FILE" || true
+    rm -rf "$bk_dir"
+    return 1
+  fi
+  if ! restart_and_check; then
+    warn "服务重启后健康检查失败，正在回滚到原配置..."
+    restore_reconfigure_backup
+    rm -rf "$bk_dir"
+    return 1
+  fi
+
   if [[ "$ACCESS" == "local" ]]; then
     remove_nginx_site || true
-    rm -f "$DOMAIN_FILE" || true
-  else
-    rm -f "$DOMAIN_FILE" || true
-  fi
-  restart_and_check || die "服务重启后健康检查失败，请查看: journalctl -u ${SERVICE}"
-  if [[ "$ACCESS" == "domain" ]]; then
-    if ! configure_domain_https "$DOMAIN" "$EMAIL" "$BACKEND_PORT"; then
-      warn "域名 HTTPS 配置失败；面板服务仍在本机 127.0.0.1:${BACKEND_PORT} 运行。"
-      print_install_summary "reconfigure"
-      exit 1
-    fi
-    printf '%s\n' "$DOMAIN" > "$DOMAIN_FILE" || die "写入域名标记失败"
-    chmod 0644 "$DOMAIN_FILE" || true
-  else
+    disable_cert_renewal "$existing_domain"
+    rm -f "$DOMAIN_FILE" 2>/dev/null || true
     if [[ -n "$LISTEN_HOST" ]] && ! is_loopback_host "$LISTEN_HOST"; then
-      open_firewall_port "$LISTEN_PORT"
+      open_firewall_port "$LISTEN_PORT" || true
+    fi
+  else
+    if ! configure_domain_https "$DOMAIN" "$EMAIL" "$BACKEND_PORT"; then
+      warn "域名 HTTPS 配置失败，正在回滚到原有访问配置..."
+      restore_reconfigure_backup
+      rm -rf "$bk_dir"
+      return 1
+    fi
+    if ! printf '%s\n' "$DOMAIN" > "$DOMAIN_FILE"; then
+      warn "写入域名标记失败，正在回滚..."
+      restore_reconfigure_backup
+      rm -rf "$bk_dir"
+      return 1
+    fi
+    chmod 0644 "$DOMAIN_FILE" || true
+    touch "${CONFIG_DIR}/cert-names" 2>/dev/null || true
+    if ! grep -qxF "$DOMAIN" "${CONFIG_DIR}/cert-names" 2>/dev/null; then
+      printf '%s\n' "$DOMAIN" >> "${CONFIG_DIR}/cert-names" 2>/dev/null || true
+    fi
+    if [[ -n "$existing_domain" && "$existing_domain" != "$DOMAIN" ]]; then
+      disable_cert_renewal "$existing_domain"
     fi
   fi
+  rm -rf "$bk_dir"
   print_install_summary "reconfigure"
+  return 0
 }
 
 # ---------- argument parsing ----------
@@ -933,8 +1140,10 @@ if [[ ${#TRUSTED_PROXIES[@]} -gt 0 ]]; then
 fi
 
 if [[ "$ACTION" == "reconfigure" ]]; then
-  reconfigure_access_flow
-  exit 0
+  if reconfigure_access_flow; then
+    exit 0
+  fi
+  exit 1
 fi
 
 # ---------- install / upgrade ----------
@@ -1105,7 +1314,6 @@ printf '%s\n' "$REPO" > "${CONFIG_DIR}/repo" 2>/dev/null || true
 chmod 0644 "${CONFIG_DIR}/repo" 2>/dev/null || true
 if [[ -d "$DATA_DIR" ]]; then
   chown "$SERVICE_USER:$SERVICE_GROUP" "$DATA_DIR"
-  chmod 0750 "$DATA_DIR"
 else
   install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_GROUP" "$DATA_DIR"
 fi
@@ -1115,12 +1323,18 @@ if [[ "$FRESH" -eq 0 ]]; then
   systemctl stop "$SERVICE" >/dev/null 2>&1 || true
   install -d -m 0700 "$BACKUP_DIR"
   BACKUP_FILE="${BACKUP_DIR}/pre-upgrade-$(date +%Y%m%d-%H%M%S).tar.gz"
+  BK_DATA_DIR="$(runtime_data_dir)"
   TAR_TARGETS=()
-  [[ -d "$DATA_DIR" ]] && TAR_TARGETS+=("var/lib/cdt-guard")
-  [[ -d "$CONFIG_DIR" ]] && TAR_TARGETS+=("etc/cdt-guard")
+  [[ -d "$BK_DATA_DIR" ]] && TAR_TARGETS+=("${BK_DATA_DIR#/}")
+  [[ -d "$CONFIG_DIR" ]] && TAR_TARGETS+=("${CONFIG_DIR#/}")
   if [[ ${#TAR_TARGETS[@]} -gt 0 ]]; then
-    tar -czf "$BACKUP_FILE" -C / "${TAR_TARGETS[@]}" 2>/dev/null || warn "failed to create pre-upgrade backup; continuing"
-    if [[ -f "$BACKUP_FILE" ]]; then chmod 0600 "$BACKUP_FILE"; log "pre-upgrade backup: ${BACKUP_FILE}"; fi
+    if ! tar -czf "$BACKUP_FILE" -C / "${TAR_TARGETS[@]}" 2>/dev/null || [[ ! -s "$BACKUP_FILE" ]]; then
+      warn "升级前备份失败，已中止升级并尝试恢复原服务"
+      systemctl start "$SERVICE" >/dev/null 2>&1 || true
+      die "failed to create pre-upgrade backup"
+    fi
+    chmod 0600 "$BACKUP_FILE"
+    log "pre-upgrade backup: ${BACKUP_FILE}"
   fi
 fi
 
@@ -1132,6 +1346,13 @@ else
   log "keeping existing ${CONFIG_FILE}"
 fi
 
+# Ensure the actual data_dir from config.toml is owned by the service user and
+# writable under the systemd sandbox (also heals root-owned files from CLI runs).
+RUNTIME_DATA_DIR="$(runtime_data_dir)"
+install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_GROUP" "$RUNTIME_DATA_DIR"
+chown -R "$SERVICE_USER:$SERVICE_GROUP" "$RUNTIME_DATA_DIR" "$DATA_DIR" 2>/dev/null || chown -R "$SERVICE_USER:$SERVICE_GROUP" "$RUNTIME_DATA_DIR"
+chmod 0750 "$RUNTIME_DATA_DIR" "$DATA_DIR"
+
 # ---------- install binary atomically ----------
 PREV_BIN="${BIN_DIR}/.cdt-guard.prev.$$"
 if [[ -f "$BIN" ]]; then
@@ -1142,7 +1363,11 @@ mv -f "${BIN_DIR}/.cdt-guard.new.$$" "$BIN"
 log "installed ${BIN} (${ARCHIVE_NAME})"
 
 # ---------- systemd unit ----------
-cat > "$UNIT_FILE" <<'EOF'
+RW_PATHS="$DATA_DIR"
+if [[ "$RUNTIME_DATA_DIR" != "$DATA_DIR" ]]; then
+  RW_PATHS="${RW_PATHS} ${RUNTIME_DATA_DIR}"
+fi
+cat > "$UNIT_FILE" <<EOF
 [Unit]
 Description=CDT Guard - Aliyun CDT traffic guard for ECS
 Documentation=https://github.com/YCJE/CDTGuard
@@ -1172,7 +1397,7 @@ ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6
 LockPersonality=true
 MemoryDenyWriteExecute=true
-ReadWritePaths=/var/lib/cdt-guard
+ReadWritePaths=${RW_PATHS}
 
 [Install]
 WantedBy=multi-user.target
@@ -1216,7 +1441,7 @@ CDT Guard 管理菜单
   sudo cdt-guard reconfigure          修改访问方式（域名 HTTPS / 本地 IP）
   sudo cdt-guard upgrade [版本号]     升级面板（留空升级到最新版）
   sudo cdt-guard uninstall [--purge]  卸载面板（--purge 同时删除数据/配置/证书）
-  sudo cdt-guard serve ...            前台运行服务端二进制（高级）
+  sudo cdt-guard serve ...            前台运行服务端（自动以 cdt-guard 服务用户运行）
   sudo cdt-guard admin reset-password 重置管理员密码
   sudo cdt-guard setup-token --rotate 重新生成初始化令牌
   cdt-guard version                   查看版本
@@ -1348,14 +1573,45 @@ pause_menu() {
   fi
 }
 
+menu_validate_safe_data_dir() {
+  local p="$1"
+  [[ "$p" == /* && ${#p} -le 200 && "$p" != *[$' \t\r\n']* ]] || return 1
+  [[ "$p" != "/" ]] || return 1
+  case "/$p/" in *"/../"*) return 1 ;; esac
+  case "$p" in
+    /etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*|/boot|/dev|/proc|/sys|/var|/var/lib|/opt|/opt/cdt-guard|/opt/cdt-guard/*|/home|/home/*|/root|/root/*) return 1 ;;
+  esac
+  return 0
+}
+
+menu_purge_certs() {
+  command -v certbot >/dev/null 2>&1 || return 0
+  local names="" d="" seen=" "
+  if [[ -f "$DOMAIN_FILE" ]]; then
+    d="$(tr -d '[:space:]' < "$DOMAIN_FILE" || true)"
+    [[ -n "$d" ]] && names="${d}"$'\n'
+  fi
+  if [[ -f "${CONFIG_DIR}/cert-names" ]]; then
+    names="${names}$(cat "${CONFIG_DIR}/cert-names" 2>/dev/null || true)"$'\n'
+  fi
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    [[ "$d" =~ ^[a-z0-9][a-z0-9.-]{0,252}$ ]] || continue
+    case "$seen" in *" ${d} "*) continue ;; esac
+    seen="${seen}${d} "
+    certbot delete --cert-name "$d" --non-interactive >/dev/null 2>&1 || true
+  done <<< "$names"
+}
+
 remove_nginx_site() {
-  local f
-  for f in /etc/nginx/sites-enabled/cdt-guard.conf /etc/nginx/sites-available/cdt-guard.conf /etc/nginx/conf.d/cdt-guard.conf; do
-    if [[ -L "$f" && ! -e "$f" ]]; then
-      rm -f "$f" 2>/dev/null || true
-      continue
-    fi
-    if [[ -f "$f" ]] && { grep -q "Managed by CDT Guard installer" "$f" 2>/dev/null || [[ -s "$DOMAIN_FILE" ]]; }; then
+  local f target
+  for f in /etc/nginx/sites-enabled/cdt-guard.conf /etc/nginx/sites-available/cdt-guard.conf /etc/nginx/conf.d/cdt-guard.conf /etc/nginx/http.d/cdt-guard.conf; do
+    if [[ -L "$f" ]]; then
+      target="$(readlink "$f" 2>/dev/null || true)"
+      case "$target" in
+        cdt-guard.conf|*/cdt-guard.conf) rm -f "$f" 2>/dev/null || true ;;
+      esac
+    elif [[ -f "$f" ]] && grep -q "Managed by CDT Guard installer" "$f" 2>/dev/null; then
       rm -f "$f" 2>/dev/null || true
     fi
   done
@@ -1369,8 +1625,11 @@ remove_nginx_site() {
 }
 
 uninstall_panel() {
-  local purge="$1" domain=""
+  local purge="$1" custom_data_dir=""
   need_root
+  if [[ -f "$CONFIG_FILE" ]]; then
+    custom_data_dir="$(config_get data_dir || true)"
+  fi
   log "正在停止并移除 CDT Guard 服务..."
   if command -v systemctl >/dev/null 2>&1; then
     systemctl stop "$SERVICE" >/dev/null 2>&1 || true
@@ -1381,21 +1640,19 @@ uninstall_panel() {
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
   fi
-  if [[ -f "$DOMAIN_FILE" ]]; then
-    domain="$(tr -d '[:space:]' < "$DOMAIN_FILE" || true)"
-  fi
   rm -f /usr/local/bin/cdt-guard /usr/local/bin/cdt-guard-passwd /usr/local/bin/cdt-guard-setup-token /usr/local/bin/cdt-guard-menu || true
   remove_nginx_site || true
+  if [[ "$purge" -eq 1 ]]; then menu_purge_certs; fi
   rm -f "$DOMAIN_FILE" || true
   rm -f /etc/letsencrypt/renewal-hooks/deploy/cdt-guard-nginx.sh || true
   rm -rf "$ACME_WEBROOT" || true
   rm -rf "$INSTALL_DIR" || true
   if [[ "$purge" -eq 1 ]]; then
     warn "正在彻底删除数据、配置、备份与证书（不可恢复）"
-    if [[ -n "$domain" ]] && command -v certbot >/dev/null 2>&1; then
-      certbot delete --cert-name "$domain" --non-interactive >/dev/null 2>&1 || true
-    fi
     rm -rf "$DATA_DIR" "$CONFIG_DIR" "$BACKUP_DIR" || true
+    if [[ -n "$custom_data_dir" && "$custom_data_dir" != "$DATA_DIR" ]] && menu_validate_safe_data_dir "$custom_data_dir"; then
+      rm -rf "${custom_data_dir%/}" || true
+    fi
     if id -u cdt-guard >/dev/null 2>&1; then userdel cdt-guard >/dev/null 2>&1 || true; fi
     if getent group cdt-guard >/dev/null 2>&1; then groupdel cdt-guard >/dev/null 2>&1 || true; fi
     log "CDT Guard 及其数据、配置、证书已全部删除。"
@@ -1574,11 +1831,11 @@ case "${1:-}" in
   upgrade) shift; exec "$MENU" --upgrade "$@" ;;
   reconfigure) shift; exec "$MENU" --reconfigure "$@" ;;
   help|-h|--help) exec "$MENU" --help ;;
-  admin|setup-token)
-    # Run as the service user so SQLite/WAL files keep correct ownership.
+  admin|setup-token|migrate|serve)
+    # Run as the service user so master.key/SQLite/WAL files stay service-owned.
     exec runuser -u cdt-guard -- "$BIN" "$@"
     ;;
-  serve|healthcheck|migrate|version) exec "$BIN" "$@" ;;
+  healthcheck|version) exec "$BIN" "$@" ;;
   *) exec "$BIN" "$@" ;;
 esac
 EOF
@@ -1638,6 +1895,10 @@ if [[ "$FRESH" -eq 1 ]]; then
     fi
     printf '%s\n' "$DOMAIN" > "$DOMAIN_FILE" || die "写入域名标记失败"
     chmod 0644 "$DOMAIN_FILE" || true
+    touch "${CONFIG_DIR}/cert-names" 2>/dev/null || true
+    if ! grep -qxF "$DOMAIN" "${CONFIG_DIR}/cert-names" 2>/dev/null; then
+      printf '%s\n' "$DOMAIN" >> "${CONFIG_DIR}/cert-names" 2>/dev/null || true
+    fi
   else
     remove_nginx_site || true
     rm -f "$DOMAIN_FILE" || true
@@ -1647,7 +1908,16 @@ if [[ "$FRESH" -eq 1 ]]; then
   fi
   print_install_summary "fresh"
 elif [[ "$UPGRADE_RECONFIGURE" -eq 1 ]]; then
-  reconfigure_access_flow
+  if ! reconfigure_access_flow; then
+    warn "升级后的访问方式配置失败，回滚到升级前的二进制..."
+    systemctl stop "$SERVICE" >/dev/null 2>&1 || true
+    if [[ -n "$PREV_BIN" && -f "$PREV_BIN" ]]; then
+      mv -f "$PREV_BIN" "$BIN" || true
+      PREV_BIN=""
+    fi
+    restart_and_check || warn "回滚二进制后健康检查未通过"
+    exit 1
+  fi
   exit 0
 else
   print_install_summary "upgrade"

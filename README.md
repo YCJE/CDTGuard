@@ -167,7 +167,7 @@ sudo cdt-guard uninstall       # 卸载（保留数据与配置）
 sudo cdt-guard uninstall --purge  # 彻底卸载（含数据、配置、备份、证书）
 ```
 
-`cdt-guard serve`、`cdt-guard admin reset-password`、`cdt-guard setup-token` 等底层命令仍可通过包装命令调用（`admin`/`setup-token` 会自动以 `cdt-guard` 服务用户身份运行以保持数据文件属主正确）。
+`cdt-guard serve`、`cdt-guard admin reset-password`、`cdt-guard setup-token`、`cdt-guard migrate` 等底层命令仍可通过包装命令调用（`admin`/`setup-token`/`migrate`/`serve` 会自动以 `cdt-guard` 服务用户身份运行以保持密钥与数据库文件属主正确）。修改访问方式失败时会自动回滚到修改前的 `config.toml`、域名标记、Nginx 配置与监听地址（升级附带重配失败时也会回滚二进制）；若自定义了 `data_dir`，安装/升级会自动将其加入 systemd `ReadWritePaths`、修复属主并纳入升级前备份，但请勿把 `data_dir` 放在 `/home`、`/root`、`/etc`、`/usr`、`/opt/cdt-guard` 等系统目录下。
 
 ## 反向代理与 HTTPS
 

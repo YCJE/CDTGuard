@@ -379,7 +379,15 @@ func (s *Store) GetInstanceNetwork(ctx context.Context, instanceID int64) (domai
 
 // BuildBillingView joins cached BSS results with active accounts and instances.
 func (s *Store) BuildBillingView(ctx context.Context, now time.Time) (domain.BillingView, error) {
-	out := domain.BillingView{Accounts: []domain.AccountBillingView{}, GeneratedAt: now.UTC()}
+	// GeneratedAt tracks persisted data timestamps rather than request time so
+	// conditional GETs can return 304 when cached billing content is unchanged.
+	latest := time.Time{}
+	touch := func(t *time.Time) {
+		if t != nil && t.After(latest) {
+			latest = *t
+		}
+	}
+	out := domain.BillingView{Accounts: []domain.AccountBillingView{}}
 	accounts, err := s.ListAccounts(ctx)
 	if err != nil {
 		return out, err
@@ -483,7 +491,14 @@ func (s *Store) BuildBillingView(ctx context.Context, now time.Time) (domain.Bil
 			rounded := round2(total)
 			view.TotalInstanceCost = &rounded
 		}
+		touch(view.BalanceFetchedAt)
+		touch(view.CDTBillFetchedAt)
+		touch(view.InstanceBillFetchedAt)
 		out.Accounts = append(out.Accounts, view)
 	}
+	if latest.IsZero() {
+		latest = time.Unix(0, 0).UTC()
+	}
+	out.GeneratedAt = latest.UTC()
 	return out, nil
 }

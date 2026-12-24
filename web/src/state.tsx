@@ -56,6 +56,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   pathRef.current = path
   const bootRef = useRef(bootstrap)
   bootRef.current = bootstrap
+  const overviewRef = useRef(overview)
+  overviewRef.current = overview
+  const overviewSeqRef = useRef(0)
+  const overviewLoadingCountRef = useRef(0)
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -63,15 +67,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [theme])
 
   const navigate = useCallback((to: string, opts: { replace?: boolean } = {}) => {
-    if (to === pathRef.current) return
+    const url = new URL(to, window.location.origin)
+    const targetPath = url.pathname || '/'
+    if (targetPath === pathRef.current && window.location.search === url.search) return
     if (opts.replace) window.history.replaceState({}, '', to)
     else window.history.pushState({}, '', to)
-    setPath(to)
+    pathRef.current = targetPath
+    setPath(targetPath)
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior })
   }, [])
 
   useEffect(() => {
-    const onPop = () => setPath(window.location.pathname || '/')
+    const onPop = () => {
+      pathRef.current = window.location.pathname || '/'
+      setPath(pathRef.current)
+    }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
@@ -108,10 +118,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const refreshOverview = useCallback(async (fresh = false) => {
-    setOverviewLoading(true)
+    const seq = ++overviewSeqRef.current
+    // Background conditional polls must not spin the manual refresh button.
+    const trackLoading = fresh || !overviewRef.current
+    if (trackLoading) {
+      overviewLoadingCountRef.current += 1
+      setOverviewLoading(true)
+    }
     try {
       const data = await apiGet<Overview>('/api/v1/overview', { fresh })
-      setOverview(data)
+      // Ignore out-of-order responses superseded by a newer refresh request.
+      if (seq === overviewSeqRef.current) {
+        overviewRef.current = data
+        setOverview(data)
+      }
       return data
     } catch (error) {
       if (!(error instanceof APIError && error.status === 401)) {
@@ -119,7 +139,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       return null
     } finally {
-      setOverviewLoading(false)
+      if (trackLoading) {
+        overviewLoadingCountRef.current = Math.max(0, overviewLoadingCountRef.current - 1)
+        setOverviewLoading(overviewLoadingCountRef.current > 0)
+      }
     }
   }, [])
 
@@ -133,6 +156,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const onLoggedOut = useCallback(() => {
     clearApiCache()
+    overviewSeqRef.current += 1
+    overviewRef.current = null
     setAuthenticated(false)
     setOverview(null)
     setSettings(null)
@@ -168,6 +193,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const onUnauthorized = () => {
       clearApiCache()
+      overviewSeqRef.current += 1
+      overviewRef.current = null
       setAuthenticated(false)
       setOverview(null)
       setSettings(null)

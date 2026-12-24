@@ -76,12 +76,20 @@ func sendEmail(ctx context.Context, cfg domain.EmailConfig, event domain.Notific
 	// Explicit security=none must stay plaintext even on port 465; only the
 	// default/empty security option relies on the implicit port-465 SSL rule.
 	if strings.EqualFold(cfg.Security, "ssl") || (strings.TrimSpace(cfg.Security) == "" && cfg.Port == 465) {
-		conn, err := tls.DialWithDialer(dialer, "tcp", hostPort, &tls.Config{ServerName: cfg.Host, MinVersion: tls.VersionTLS12})
+		// Dial and handshake with the caller's context and an explicit deadline.
+		// tls.DialWithDialer performs the TLS handshake on context.Background()
+		// without a deadline, which could stall the notification worker forever.
+		conn, err := dialer.DialContext(ctx, "tcp", hostPort)
 		if err != nil {
 			return err
 		}
 		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
-		client, err = smtp.NewClient(conn, cfg.Host)
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: cfg.Host, MinVersion: tls.VersionTLS12})
+		if err = tlsConn.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			return err
+		}
+		client, err = smtp.NewClient(tlsConn, cfg.Host)
 		if err != nil {
 			conn.Close()
 			return err

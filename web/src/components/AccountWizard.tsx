@@ -1,9 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, Check, ChevronLeft, ChevronRight, Cloud, ListChecks, Search, Server, ShieldCheck } from 'lucide-react'
 import { apiPost, errorMessage } from '../api'
 import { useApp } from '../state'
 import type { CreateAccountPayload, DiscoveredInstance, Scope, SiteType } from '../types'
-import { defaultQuotaForScope, formatPercent, REGIONS, regionLabel, scopeLabel, siteLabel, statusLabel } from '../utils'
+import { defaultQuotaForScope, formatPercent, REGIONS, regionLabel, scopeLabel, shortenLabel, siteLabel, statusLabel } from '../utils'
 import { Callout, Field, Modal, Spinner, StatusPill, Toggle } from './ui'
 
 const emptyForm = {
@@ -35,13 +35,32 @@ export function AccountWizard({ open, onClose, onCreated }: { open: boolean; onC
   const [aliases, setAliases] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const discoverySeq = useRef(0)
 
   const region = REGIONS.find((r) => r.id === form.regionId)
   const scope: Scope = region?.scope || 'china'
   const selectedList = useMemo(() => Object.values(selected), [selected])
   const singleBlocked = singleMode && (overview?.pools.length || 0) > 0
 
+  // Invalidate in-flight discovery when credentials/region change or the modal
+  // closes, so late responses never populate another region/account's list.
+  useEffect(() => {
+    if (!open) {
+      discoverySeq.current += 1
+      setDiscovering(false)
+    }
+  }, [open])
+
+  const invalidateDiscovery = () => {
+    discoverySeq.current += 1
+    setDiscovering(false)
+    setInstances(null)
+    setSelected({})
+  }
+
   const reset = () => {
+    discoverySeq.current += 1
+    setDiscovering(false)
     setStep(0)
     setForm(emptyForm)
     setInstances(null)
@@ -80,11 +99,13 @@ export function AccountWizard({ open, onClose, onCreated }: { open: boolean; onC
     if (!form.name.trim() || !form.accessKeyId.trim() || !form.accessKeySecret.trim()) {
       return setError('请填写账号名称、AccessKey ID 和 AccessKey Secret')
     }
+    const seq = ++discoverySeq.current
     setDiscovering(true)
     try {
       const res = await apiPost<{ scope: Scope; instances: DiscoveredInstance[] }>('/api/v1/discovery', {
         site_type: form.siteType, access_key_id: form.accessKeyId.trim(), access_key_secret: form.accessKeySecret.trim(), region_id: form.regionId,
       })
+      if (discoverySeq.current !== seq) return
       setInstances(res.instances)
       setSelected({})
       const defaultQuota = defaultQuotaForScope(res.scope)
@@ -94,10 +115,11 @@ export function AccountWizard({ open, onClose, onCreated }: { open: boolean; onC
       setThresholdsTouched(false)
       if (!poolNameEdited) setPoolName(`${form.name.trim()} · ${scopeLabel(res.scope)}`)
     } catch (err) {
+      if (discoverySeq.current !== seq) return
       setInstances(null)
       setError(errorMessage(err))
     } finally {
-      setDiscovering(false)
+      if (discoverySeq.current === seq) setDiscovering(false)
     }
   }
 
@@ -154,8 +176,8 @@ export function AccountWizard({ open, onClose, onCreated }: { open: boolean; onC
       },
       instances: selectedList.map((inst) => ({
         instance_id: inst.instance_id,
-        name: inst.name || inst.instance_id,
-        public_alias: (aliases[inst.instance_id] || inst.name || inst.instance_id).trim(),
+        name: shortenLabel(inst.name || inst.instance_id),
+        public_alias: shortenLabel((aliases[inst.instance_id] || inst.name || inst.instance_id).trim()),
         stop_mode: stopMode,
         guard_auto_stop: true,
         keepalive_enabled: false,
@@ -220,22 +242,22 @@ export function AccountWizard({ open, onClose, onCreated }: { open: boolean; onC
             <div className="form-section__title"><span><Cloud size={16} /></span><div><h3>云账号</h3><p>支持中国站与国际站；AccessKey 只用于调用阿里云 API。</p></div></div>
             <div className="form-grid form-grid--2">
               <Field label="账号显示名称">
-                <input className="input" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="例如：主力账号 / 香港业务" />
+                <input className="input" value={form.name} maxLength={100} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="例如：主力账号 / 香港业务" />
               </Field>
               <Field label="站点">
-                <select className="select" value={form.siteType} onChange={(e) => setForm({ ...form, siteType: e.target.value as SiteType })}>
+                <select className="select" value={form.siteType} onChange={(e) => { invalidateDiscovery(); setForm({ ...form, siteType: e.target.value as SiteType }) }}>
                   <option value="china">阿里云中国站（CNY）</option>
                   <option value="international">阿里云国际站（USD）</option>
                 </select>
               </Field>
               <Field label="AccessKey ID">
-                <input className="input" value={form.accessKeyId} onChange={(e) => setForm({ ...form, accessKeyId: e.target.value })} placeholder="LTAI..." autoComplete="off" spellCheck={false} />
+                <input className="input" value={form.accessKeyId} onChange={(e) => { invalidateDiscovery(); setForm({ ...form, accessKeyId: e.target.value }) }} placeholder="LTAI..." autoComplete="off" spellCheck={false} />
               </Field>
               <Field label="AccessKey Secret">
-                <input className="input" type="password" value={form.accessKeySecret} onChange={(e) => setForm({ ...form, accessKeySecret: e.target.value })} placeholder="仅保存在本机，加密存储" autoComplete="new-password" />
+                <input className="input" type="password" value={form.accessKeySecret} onChange={(e) => { invalidateDiscovery(); setForm({ ...form, accessKeySecret: e.target.value }) }} placeholder="仅保存在本机，加密存储" autoComplete="new-password" />
               </Field>
               <Field label="实例所在地域" hint="CDT 流量池按中国大陆 / 非中国大陆划分；同一账号可添加多个流量池。">
-                <select className="select" value={form.regionId} onChange={(e) => { setForm({ ...form, regionId: e.target.value }); setInstances(null); setSelected({}); if (!poolNameEdited) setPoolName('') }}>
+                <select className="select" value={form.regionId} onChange={(e) => { invalidateDiscovery(); setForm({ ...form, regionId: e.target.value }); if (!poolNameEdited) setPoolName('') }}>
                   {REGIONS.map((r) => <option key={r.id} value={r.id}>{r.label} · {r.id}</option>)}
                 </select>
               </Field>
@@ -354,7 +376,7 @@ export function AccountWizard({ open, onClose, onCreated }: { open: boolean; onC
             <div className="alias-grid">
               {selectedList.map((inst) => (
                 <Field key={inst.instance_id} label={`公开别名 · ${inst.name || inst.instance_id}`} hint="显示在公开状态页，不要填写敏感主机名或 IP">
-                  <input className="input" value={aliases[inst.instance_id] ?? (inst.name || inst.instance_id)} onChange={(e) => setAliases({ ...aliases, [inst.instance_id]: e.target.value })} placeholder="公开别名" />
+                  <input className="input" maxLength={100} value={aliases[inst.instance_id] ?? shortenLabel(inst.name || inst.instance_id)} onChange={(e) => setAliases({ ...aliases, [inst.instance_id]: e.target.value })} placeholder="公开别名" />
                 </Field>
               ))}
             </div>

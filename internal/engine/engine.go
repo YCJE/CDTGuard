@@ -31,6 +31,7 @@ type Engine struct {
 	// cannot both observe "no pending job" and enqueue conflicting work.
 	actionMu        sync.Mutex
 	lastMaintenance time.Time
+	jobTimeoutFn    func(string) time.Duration
 }
 
 // ActionError carries an API-facing error code for instance actions and batches.
@@ -55,13 +56,14 @@ func New(st *store.Store, provider aliyun.Provider, notifier *notify.Service, lo
 		notifier = notify.New()
 	}
 	return &Engine{
-		store:    st,
-		provider: provider,
-		notifier: notifier,
-		logger:   logger,
-		workers:  workers,
-		wake:     make(chan struct{}, workers),
-		now:      time.Now,
+		store:        st,
+		provider:     provider,
+		notifier:     notifier,
+		logger:       logger,
+		workers:      workers,
+		wake:         make(chan struct{}, workers),
+		now:          time.Now,
+		jobTimeoutFn: jobTimeout,
 	}
 }
 
@@ -266,6 +268,17 @@ func (e *Engine) Tick(ctx context.Context, now time.Time) error {
 			continue
 		}
 
+		// Keep retrying auto-recovery throughout the new billing month until the
+		// instance actually leaves guard-stop state. A single transient failure or
+		// "still stopping" observation at rollover must not lose recovery for a month.
+		if autoRecoverEligible(inst, pool, month) && !latched && !stale {
+			if autoRT, ok := instRTs[inst.ID]; ok && autoRT.Status == domain.StatusStopped {
+				if err := e.enqueueAutoRecover(ctx, pool, inst, month, now); err != nil {
+					e.logger.Error("enqueue auto recover retry failed", "instance_id", inst.ID, "error", err)
+				}
+			}
+		}
+
 		rtInst, ok := instRTs[inst.ID]
 		if !ok {
 			continue
@@ -327,6 +340,23 @@ func (e *Engine) jobWorker(ctx context.Context) {
 	}
 }
 
+// jobTimeout bounds how long a single background job may run (including any
+// upstream retries) so a hung call cannot occupy a worker and pool lock forever.
+func jobTimeout(jobType string) time.Duration {
+	switch jobType {
+	case domain.JobRefreshStatus:
+		return 90 * time.Second
+	case domain.JobInstanceAction, domain.JobTestNotification:
+		return 2 * time.Minute
+	case domain.JobMonitorPool, domain.JobRefreshPool, domain.JobBillingRefresh:
+		return 4 * time.Minute
+	case domain.JobBatch:
+		return 20 * time.Minute
+	default:
+		return 5 * time.Minute
+	}
+}
+
 func (e *Engine) processJob(ctx context.Context, job domain.Job) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -334,31 +364,43 @@ func (e *Engine) processJob(ctx context.Context, job domain.Job) {
 			_ = e.store.FailJob(context.Background(), job.ID, fmt.Sprintf("internal error: %v", recovered))
 		}
 	}()
+	timeoutFn := e.jobTimeoutFn
+	if timeoutFn == nil {
+		timeoutFn = jobTimeout
+	}
+	jobCtx, cancel := context.WithTimeout(ctx, timeoutFn(job.Type))
+	defer cancel()
+
 	var result string
 	var err error
 	switch job.Type {
 	case domain.JobMonitorPool:
-		result, err = e.runMonitorPool(ctx, job, "auto")
+		result, err = e.runMonitorPool(jobCtx, job, "auto")
 	case domain.JobRefreshPool:
-		result, err = e.runMonitorPool(ctx, job, "manual")
+		result, err = e.runMonitorPool(jobCtx, job, "manual")
 	case domain.JobRefreshStatus:
-		result, err = e.runRefreshStatus(ctx, job)
+		result, err = e.runRefreshStatus(jobCtx, job)
 	case domain.JobInstanceAction:
-		result, err = e.runActionJob(ctx, job)
+		result, err = e.runActionJob(jobCtx, job)
 	case domain.JobBatch:
-		result, err = e.runBatchJob(ctx, job)
+		result, err = e.runBatchJob(jobCtx, job)
 	case domain.JobBillingRefresh:
-		result, err = e.runBillingJob(ctx, job)
+		result, err = e.runBillingJob(jobCtx, job)
 	case domain.JobTestNotification:
-		result, err = e.runTestNotificationJob(ctx, job)
+		result, err = e.runTestNotificationJob(jobCtx, job)
 	default:
 		err = fmt.Errorf("unknown job type %q", job.Type)
 	}
+	// Persist terminal status with a fresh short-lived context: when jobCtx has
+	// timed out or the worker is shutting down, using jobCtx here would silently
+	// leave the job 'running' forever and block all future jobs for the instance.
+	statusCtx, statusCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer statusCancel()
 	if err != nil {
-		_ = e.store.FailJob(ctx, job.ID, err.Error())
+		_ = e.store.FailJob(statusCtx, job.ID, err.Error())
 		return
 	}
-	_ = e.store.CompleteJob(ctx, job.ID, result)
+	_ = e.store.CompleteJob(statusCtx, job.ID, result)
 }
 
 // ---------- notifications ----------
@@ -499,6 +541,18 @@ func (e *Engine) EnqueueBillingRefresh(ctx context.Context, accountID int64) ([]
 	if err != nil {
 		return nil, err
 	}
+	if accountID > 0 {
+		found := false
+		for _, acc := range accounts {
+			if acc.ID == accountID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, &ActionError{Code: "not_found", Message: "云账号不存在"}
+		}
+	}
 	now := e.now()
 	jobs := make([]domain.Job, 0)
 	for _, acc := range accounts {
@@ -509,8 +563,10 @@ func (e *Engine) EnqueueBillingRefresh(ctx context.Context, accountID int64) ([]
 			continue
 		}
 		last, _ := e.store.BillingLastAttempt(ctx, acc.ID)
-		if last != nil && now.Sub(*last) < 10*time.Minute {
-			continue
+		if last != nil {
+			if since := now.Sub(*last); since >= 0 && since < 10*time.Minute {
+				continue
+			}
 		}
 		_ = e.store.MarkBillingAttempt(ctx, acc.ID, now)
 		key := fmt.Sprintf("billing_manual:%d:%d", acc.ID, now.Unix()/600)
@@ -526,6 +582,9 @@ func (e *Engine) EnqueueBillingRefresh(ctx context.Context, accountID int64) ([]
 func (e *Engine) runBillingJob(ctx context.Context, job domain.Job) (string, error) {
 	acc, err := e.store.GetAccount(ctx, job.AccountID)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return "账号已删除，跳过账单刷新", nil
+		}
 		return "", err
 	}
 	cred := aliyun.Credentials{SiteType: acc.SiteType, AccessKeyID: acc.AccessKeyID, AccessKeySecret: acc.AccessKeySecret}

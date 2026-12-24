@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"cdtguard/internal/aliyun"
 	"cdtguard/internal/domain"
@@ -225,6 +226,9 @@ func (e *Engine) executeInstanceAction(ctx context.Context, p actionPayload) (st
 			if p.Source == domain.SourceKeepAlive {
 				_ = e.store.UpdateKeepAliveState(ctx, inst.ID, 0, nil)
 			}
+			if p.Source == domain.SourceAutoRecover && inst.GuardStoppedMonth != "" {
+				_ = e.store.SetGuardStoppedMonth(ctx, inst.ID, "")
+			}
 			return "实例已在运行，跳过", true, nil
 		case domain.StatusStarting:
 			if isManual {
@@ -267,7 +271,7 @@ func (e *Engine) executeInstanceAction(ctx context.Context, p actionPayload) (st
 		}
 		if err = e.provider.ControlInstance(ctx, cred, inst.RegionID, inst.InstanceID, domain.ActionStart, inst.StopMode); err != nil {
 			rt.LastError = "start failed: " + err.Error()
-			_ = e.store.SaveInstanceRuntime(ctx, rt)
+			_ = saveRuntimeDetached(ctx, e.store, rt)
 			return "", false, fmt.Errorf("调用阿里云开机失败: %w", err)
 		}
 		rt.Status = domain.StatusStarting
@@ -275,16 +279,18 @@ func (e *Engine) executeInstanceAction(ctx context.Context, p actionPayload) (st
 		rt.LastError = ""
 		rt.KeepAliveFailures = 0
 		rt.KeepAliveNextAt = nil
-		if err = e.store.SaveInstanceRuntime(ctx, rt); err != nil {
+		if err = saveRuntimeDetached(ctx, e.store, rt); err != nil {
 			return "", false, err
 		}
+		resetKeepAliveDetached(ctx, e.store, inst.ID)
 		if isManual {
 			_ = e.store.SetManualHold(ctx, inst.ID, false, nil)
-			// A manual start takes the instance out of guard-stop recovery:
-			// next month's auto-recover only targets instances still stopped by guard.
-			if inst.GuardStoppedMonth != "" {
-				_ = e.store.SetGuardStoppedMonth(ctx, inst.ID, "")
-			}
+		}
+		// Both manual start and auto-recover start take the instance out of
+		// guard-stop recovery: auto-recover only targets instances still stopped
+		// by guard and not yet recovered or started by other means.
+		if (isManual || p.Source == domain.SourceAutoRecover) && inst.GuardStoppedMonth != "" {
+			_ = e.store.SetGuardStoppedMonth(ctx, inst.ID, "")
 		}
 		switch p.Source {
 		case domain.SourceAutoRecover:
@@ -304,8 +310,8 @@ func (e *Engine) executeInstanceAction(ctx context.Context, p actionPayload) (st
 	if p.Action != domain.ActionStop {
 		return "", false, fmt.Errorf("unsupported action %q", p.Action)
 	}
-	if p.Source == domain.SourceGuard && (!latched || pool.GuardMode != domain.GuardModeStop || !inst.GuardAutoStop) {
-		return "熔断锁存未生效或实例未启用自动关机，跳过自动关机", true, nil
+	if p.Source == domain.SourceGuard && (!latched || pool.GuardPaused || pool.GuardMode != domain.GuardModeStop || !inst.GuardAutoStop) {
+		return "熔断锁存未生效、保护已暂停或实例未启用自动关机，跳过自动关机", true, nil
 	}
 
 	switch rt.Status {
@@ -332,13 +338,13 @@ func (e *Engine) executeInstanceAction(ctx context.Context, p actionPayload) (st
 	}
 	if err = e.provider.ControlInstance(ctx, cred, inst.RegionID, inst.InstanceID, domain.ActionStop, inst.StopMode); err != nil {
 		rt.LastError = "stop failed: " + err.Error()
-		_ = e.store.SaveInstanceRuntime(ctx, rt)
+		_ = saveRuntimeDetached(ctx, e.store, rt)
 		return "", false, fmt.Errorf("调用阿里云关机失败: %w", err)
 	}
 	rt.Status = domain.StatusStopping
 	rt.StatusUpdatedAt = &now
 	rt.LastError = ""
-	if err = e.store.SaveInstanceRuntime(ctx, rt); err != nil {
+	if err = saveRuntimeDetached(ctx, e.store, rt); err != nil {
 		return "", false, err
 	}
 	if isManual {
@@ -357,6 +363,10 @@ func (e *Engine) executeInstanceAction(ctx context.Context, p actionPayload) (st
 }
 
 func (e *Engine) handleActionFailure(ctx context.Context, p actionPayload, actionErr error) {
+	// Persist failure bookkeeping even when the job's context timed out (e.g.
+	// ControlInstance hung until job deadline) or the server is shutting down.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
 	inst, err := e.store.GetInstance(ctx, p.InstanceID)
 	if err != nil {
 		return
@@ -395,16 +405,37 @@ func (e *Engine) handleActionFailure(ctx context.Context, p actionPayload, actio
 			Message: fmt.Sprintf("实例 %s 保活启动失败（连续第 %d 次）：%s", inst.Name, failures, actionErr.Error()),
 			PoolID:  inst.PoolID, InstanceID: inst.ID,
 			Fields: map[string]string{"实例": inst.Name, "连续失败": fmt.Sprintf("%d 次", failures), "错误": actionErr.Error()}}, notifyOutbox)
-	case domain.SourceSchedule, domain.SourceAutoRecover:
-		title := "定时任务失败"
-		if p.Source == domain.SourceAutoRecover {
-			title = "次月自动恢复失败"
+	case domain.SourceAutoRecover:
+		// Auto-recovery retries on subsequent buckets; keep logging every failure
+		// to events but cap external push notifications to once per instance/day
+		// so a persistent cloud-side error cannot spam channels.
+		dayKey := fmt.Sprintf("autorecover_notify:%d:%s", inst.ID, e.now().In(domain.BillingZone).Format("2006-01-02"))
+		notifyOutbox := false
+		if claimed, claimErr := e.store.ClaimActionEvent(ctx, dayKey, inst.PoolID, inst.ID, "auto_recover_notify", "", ""); claimErr == nil && claimed {
+			notifyOutbox = true
 		}
-		e.emitEvent(ctx, &settings, domain.Event{Type: "auto_action_failed", Severity: "warning", Title: title,
+		e.emitEvent(ctx, &settings, domain.Event{Type: "auto_action_failed", Severity: "warning", Title: "次月自动恢复失败",
+			Message: fmt.Sprintf("实例 %s 自动开机失败：%s（稍后将自动重试）", inst.Name, actionErr.Error()),
+			PoolID:  inst.PoolID, InstanceID: inst.ID,
+			Fields: map[string]string{"实例": inst.Name, "动作": actionCN(p.Action), "错误": actionErr.Error()}}, notifyOutbox)
+	case domain.SourceSchedule:
+		e.emitEvent(ctx, &settings, domain.Event{Type: "auto_action_failed", Severity: "warning", Title: "定时任务失败",
 			Message: fmt.Sprintf("实例 %s 自动%s失败：%s", inst.Name, actionCN(p.Action), actionErr.Error()),
 			PoolID:  inst.PoolID, InstanceID: inst.ID,
 			Fields: map[string]string{"实例": inst.Name, "动作": actionCN(p.Action), "错误": actionErr.Error()}}, true)
 	}
+}
+
+func saveRuntimeDetached(ctx context.Context, st *store.Store, rt domain.InstanceRuntime) error {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return st.SaveInstanceRuntime(wctx, rt)
+}
+
+func resetKeepAliveDetached(ctx context.Context, st *store.Store, instanceID int64) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	_ = st.UpdateKeepAliveState(wctx, instanceID, 0, nil)
 }
 
 func actionCN(action string) string {
@@ -568,7 +599,7 @@ func (e *Engine) runBatchJob(ctx context.Context, job domain.Job) (string, error
 				rt, _, _ := e.store.GetInstanceRuntime(ctx, inst.ID)
 				err = applyBatchSettings(&fresh, rt, req.Settings)
 				if err == nil {
-					err = e.store.UpdateInstance(ctx, fresh)
+					err = e.store.UpdateInstancePatch(ctx, fresh.ID, batchSettingsPatch(req.Settings, fresh))
 				}
 				if err == nil && req.Settings != nil && req.Settings.KeepAliveEnabled != nil && !*req.Settings.KeepAliveEnabled {
 					_ = e.store.UpdateKeepAliveState(ctx, fresh.ID, 0, nil)
@@ -663,6 +694,52 @@ func applyBatchSettings(inst *domain.Instance, rt domain.InstanceRuntime, patch 
 	return ValidateSchedule(*inst)
 }
 
+// batchSettingsPatch builds a column-scoped patch containing only fields present
+// in the batch request so unrelated fields edited concurrently by admins persist.
+func batchSettingsPatch(p *BatchSettings, merged domain.Instance) store.InstancePatch {
+	out := store.InstancePatch{}
+	if p == nil {
+		return out
+	}
+	if p.StopMode != nil {
+		v := merged.StopMode
+		out.StopMode = &v
+	}
+	if p.GuardAutoStop != nil {
+		v := merged.GuardAutoStop
+		out.GuardAutoStop = &v
+	}
+	if p.KeepAliveEnabled != nil {
+		v := merged.KeepAliveEnabled
+		out.KeepAliveEnabled = &v
+	}
+	if p.ScheduleEnabled != nil {
+		v := merged.ScheduleEnabled
+		out.ScheduleEnabled = &v
+	}
+	if p.ScheduleMode != nil {
+		v := merged.ScheduleMode
+		out.ScheduleMode = &v
+	}
+	if p.StartTime != nil {
+		v := merged.StartTime
+		out.StartTime = &v
+	}
+	if p.StopTime != nil {
+		v := merged.StopTime
+		out.StopTime = &v
+	}
+	if p.StartCron != nil {
+		v := merged.StartCron
+		out.StartCron = &v
+	}
+	if p.StopCron != nil {
+		v := merged.StopCron
+		out.StopCron = &v
+	}
+	return out
+}
+
 // runRefreshStatus refreshes one instance's ECS details after a transition or on demand.
 func (e *Engine) runRefreshStatus(ctx context.Context, job domain.Job) (string, error) {
 	inst, err := e.store.GetInstance(ctx, job.InstanceID)
@@ -709,11 +786,16 @@ func (e *Engine) runRefreshStatus(ctx context.Context, job domain.Job) (string, 
 	}
 	rt.Status = found.Status
 	rt.StatusUpdatedAt = &now
+	clearKeepAlive := false
 	if rt.Status == domain.StatusRunning {
 		// The instance has recovered (possibly externally); clear any stale
 		// keepalive failure streak so UI state and future notifications reset.
+		clearKeepAlive = rt.KeepAliveFailures != 0 || rt.KeepAliveNextAt != nil
 		rt.KeepAliveFailures = 0
 		rt.KeepAliveNextAt = nil
+		if inst.GuardStoppedMonth != "" {
+			_ = e.store.SetGuardStoppedMonth(ctx, inst.ID, "")
+		}
 	}
 	rt.InstanceType = found.InstanceType
 	rt.ChargeType = found.ChargeType
@@ -729,6 +811,9 @@ func (e *Engine) runRefreshStatus(ctx context.Context, job domain.Job) (string, 
 	rt.LastError = ""
 	if err = e.store.SaveInstanceRuntime(ctx, rt); err != nil {
 		return "", err
+	}
+	if clearKeepAlive {
+		_ = e.store.UpdateKeepAliveState(ctx, inst.ID, 0, nil)
 	}
 	return "状态已更新: " + rt.Status, nil
 }

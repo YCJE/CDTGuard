@@ -407,3 +407,91 @@ func TestTrafficCacheSeparatesSites(t *testing.T) {
 		t.Fatalf("same AccessKey ID on different sites must not share cache, calls=%d", calls)
 	}
 }
+
+func TestGetTrafficAllowsExplicitEmptyTrafficDetails(t *testing.T) {
+	cred := Credentials{SiteType: domain.SiteChina, AccessKeyID: "EMPTY-AK", AccessKeySecret: "SK"}
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{"top level empty list", map[string]any{"RequestId": "r1", "TrafficDetails": []any{}}},
+		{"nested Data empty list", map[string]any{"RequestId": "r2", "Data": map[string]any{"TrafficDetails": []any{}}}},
+		{"nested Item empty list", map[string]any{"RequestId": "r3", "TrafficDetails": map[string]any{"Item": []any{}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := newTestClient(rtFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				return jsonResponse(tc.body), nil
+			}))
+			res, err := client.GetTraffic(context.Background(), cred, domain.ScopeChina)
+			if err != nil {
+				t.Fatalf("explicit empty TrafficDetails must be valid zero traffic, got err=%v", err)
+			}
+			if res.UsedGB != 0 || res.ByRegion == nil || len(res.ByRegion) != 0 {
+				t.Fatalf("unexpected zero traffic result: %#v", res)
+			}
+			if res.FetchedAt.IsZero() || calls != 1 {
+				t.Fatalf("expected one successful fetch with timestamp, calls=%d res=%#v", calls, res)
+			}
+		})
+	}
+
+	// A response with the field entirely missing is still malformed and must fail.
+	missingClient := newTestClient(rtFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResponse(map[string]any{"RequestId": "missing"}), nil
+	}))
+	if _, err := missingClient.GetTraffic(context.Background(), Credentials{AccessKeyID: "MISSING-AK", AccessKeySecret: "SK"}, domain.ScopeChina); err == nil {
+		t.Fatal("missing TrafficDetails field must still return an error")
+	}
+}
+
+func TestControlInstanceVerifiesStatusAfterAmbiguousFailure(t *testing.T) {
+	cred := Credentials{AccessKeyID: "AK", AccessKeySecret: "SK"}
+
+	for _, tc := range []struct {
+		name       string
+		action     string
+		cloudState string
+		wantNil    bool
+	}{
+		{"start timed out but instance Starting", "start", "Starting", true},
+		{"start failed and instance already Running", "start", "Running", true},
+		{"start failed and instance still Stopped", "start", "Stopped", false},
+		{"stop timed out but instance Stopping", "stop", "Stopping", true},
+		{"stop timed out and instance Stopped", "stop", "Stopped", true},
+		{"stop failed and instance still Running", "stop", "Running", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			describeCalls := 0
+			client := newTestClient(rtFunc(func(r *http.Request) (*http.Response, error) {
+				_ = r.ParseForm()
+				switch r.Form.Get("Action") {
+				case "StartInstance", "StopInstance":
+					resp := jsonResponse(map[string]any{"Code": "IncorrectInstanceStatus", "Message": "status conflict"})
+					resp.StatusCode = 400
+					return resp, nil
+				case "DescribeInstances":
+					describeCalls++
+					return jsonResponse(map[string]any{"Instances": map[string]any{"Instance": []any{
+						map[string]any{"InstanceId": "i-1", "Status": tc.cloudState},
+					}}}), nil
+				default:
+					t.Fatalf("unexpected action %q", r.Form.Get("Action"))
+					return nil, nil
+				}
+			}))
+
+			err := client.ControlInstance(context.Background(), cred, "cn-hangzhou", "i-1", tc.action, domain.StopModeCharging)
+			if tc.wantNil && err != nil {
+				t.Fatalf("expected nil after cloud status verification, got %v", err)
+			}
+			if !tc.wantNil && err == nil {
+				t.Fatal("expected original error when cloud status does not show transition")
+			}
+			if describeCalls != 1 {
+				t.Fatalf("expected exactly 1 DescribeInstances verification call, got %d", describeCalls)
+			}
+		})
+	}
+}

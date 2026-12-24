@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { CalendarClock, Check, Eye, EyeOff, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { apiGet, apiPatch, apiPost, errorMessage, waitJob } from '../api'
 import { useApp } from '../state'
 import type { BatchSettings, DiscoveredInstance, InstanceNetwork, InstanceView, PoolView } from '../types'
-import { defaultQuotaForScope, formatGB, formatFullDateTime, formatPercent, regionLabel, REGIONS, scopeLabel, shortScopeLabel, statusLabel, statusTone, stopModeLabel } from '../utils'
+import { defaultQuotaForScope, formatGB, formatFullDateTime, formatPercent, regionLabel, REGIONS, scopeLabel, shortScopeLabel, shortenLabel, statusLabel, statusTone, stopModeLabel } from '../utils'
 import { Callout, CopyButton, Field, Modal, Spinner, StatusPill, Toggle } from './ui'
 
 // ---------- Pool settings ----------
@@ -70,7 +70,7 @@ export function PoolSettingsModal({ open, pool, onClose, onSaved }: { open: bool
     >
       <div className="form-grid form-grid--2">
         <Field label="流量池名称" className="span-2">
-          <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
+          <input className="input" maxLength={100} value={name} onChange={(e) => setName(e.target.value)} />
         </Field>
         <Field label="本月额度（GB）">
           <input className="input" type="number" min={0.1} step="0.1" value={quotaGB} onChange={(e) => setQuotaGB(Number(e.target.value))} />
@@ -201,10 +201,10 @@ export function InstanceSettingsModal({ open, instance, onClose, onSaved }: { op
     >
       <div className="form-grid form-grid--2">
         <Field label="实例名称（仅管理端）">
-          <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
+          <input className="input" maxLength={100} value={name} onChange={(e) => setName(e.target.value)} />
         </Field>
         <Field label="公开别名" hint="显示在公开状态页，不要包含敏感信息">
-          <input className="input" value={publicAlias} onChange={(e) => setPublicAlias(e.target.value)} placeholder="公开页面显示的名称" />
+          <input className="input" maxLength={100} value={publicAlias} onChange={(e) => setPublicAlias(e.target.value)} placeholder="公开页面显示的名称" />
         </Field>
       </div>
 
@@ -552,34 +552,45 @@ export function AddInstanceModal({ open, pool, existingCloudIDs, onClose, onAdde
   const [stopMode, setStopMode] = useState<'StopCharging' | 'KeepCharging'>('StopCharging')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const discoverSeq = useRef(0)
 
   useEffect(() => {
-    if (!open || !pool) return
+    if (!open || !pool) {
+      discoverSeq.current += 1
+      setDiscovering(false)
+      return
+    }
+    discoverSeq.current += 1
     const regions = REGIONS.filter((r) => r.scope === pool.scope)
     setRegionID(regions[0]?.id || 'cn-hangzhou')
     setInstances(null)
     setSelected({})
+    setDiscovering(false)
     setStopMode('StopCharging')
     setError('')
     setBusy(false)
-  }, [open, pool])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, pool?.id])
 
   if (!pool) return null
   const regions = REGIONS.filter((r) => r.scope === pool.scope)
   const existing = new Set(existingCloudIDs)
 
   const discover = async () => {
+    const seq = ++discoverSeq.current
     setError('')
     setDiscovering(true)
     try {
       const res = await apiPost<{ instances: DiscoveredInstance[] }>(`/api/v1/accounts/${pool.account_id}/discover`, { region_id: regionID })
+      if (discoverSeq.current !== seq) return
       setInstances(res.instances)
       setSelected({})
     } catch (err) {
+      if (discoverSeq.current !== seq) return
       setInstances(null)
       setError(errorMessage(err))
     } finally {
-      setDiscovering(false)
+      if (discoverSeq.current === seq) setDiscovering(false)
     }
   }
 
@@ -593,7 +604,8 @@ export function AddInstanceModal({ open, pool, existingCloudIDs, onClose, onAdde
     for (const inst of list) {
       try {
         await apiPost(`/api/v1/pools/${pool.id}/instances`, {
-          region_id: regionID, instance_id: inst.instance_id, name: inst.name || inst.instance_id, public_alias: inst.name || inst.instance_id,
+          region_id: regionID, instance_id: inst.instance_id,
+          name: shortenLabel(inst.name || inst.instance_id), public_alias: shortenLabel(inst.name || inst.instance_id),
           stop_mode: stopMode, guard_auto_stop: true, keepalive_enabled: false, schedule_enabled: false, schedule_mode: 'simple', start_time: '08:00', stop_time: '23:30',
         })
         added.push(inst.instance_id)
@@ -637,7 +649,7 @@ export function AddInstanceModal({ open, pool, existingCloudIDs, onClose, onAdde
       )}
     >
       <div className="inline-action">
-        <select className="select" value={regionID} onChange={(e) => { setRegionID(e.target.value); setInstances(null); setSelected({}) }}>
+        <select className="select" value={regionID} disabled={busy} onChange={(e) => { discoverSeq.current += 1; setDiscovering(false); setRegionID(e.target.value); setInstances(null); setSelected({}) }}>
           {regions.map((r) => <option key={r.id} value={r.id}>{r.label} · {r.id}</option>)}
         </select>
         <button type="button" className="btn btn--soft" onClick={() => void discover()} disabled={discovering}>{discovering ? <Spinner size={15} /> : <RefreshCw size={15} />}发现实例</button>

@@ -13,8 +13,12 @@ export class APIError extends Error {
 
 type CacheEntry = { etag: string; data: unknown }
 const getCache = new Map<string, CacheEntry>()
+// Bumped on cache invalidation so in-flight GETs started before a mutation cannot
+// re-populate the ETag cache with pre-mutation responses.
+let cacheGeneration = 0
 
 export function clearApiCache(prefix?: string) {
+  cacheGeneration++
   if (!prefix) {
     getCache.clear()
     return
@@ -60,12 +64,18 @@ function handleUnauthorized(path: string, res: Response) {
 }
 
 export async function apiGet<T>(path: string, opts: { fresh?: boolean } = {}): Promise<T> {
+  const gen = cacheGeneration
   const headers: Record<string, string> = { Accept: 'application/json' }
   const cached = opts.fresh ? undefined : getCache.get(path)
   if (cached) headers['If-None-Match'] = cached.etag
   const res = await fetch(path, { headers, credentials: 'same-origin', cache: 'no-store' })
-  if (res.status === 304 && cached) {
+  if (res.status === 304 && cached && gen === cacheGeneration) {
     return cached.data as T
+  }
+  if (res.status === 304) {
+    // Cache was invalidated while revalidating; refetch unconditionally so the
+    // caller never receives pre-mutation data.
+    return apiGet<T>(path, { fresh: true })
   }
   if (!res.ok) {
     handleUnauthorized(path, res)
@@ -73,7 +83,7 @@ export async function apiGet<T>(path: string, opts: { fresh?: boolean } = {}): P
   }
   const data = (await res.json()) as T
   const etag = res.headers.get('ETag')
-  if (etag) getCache.set(path, { etag, data })
+  if (etag && gen === cacheGeneration) getCache.set(path, { etag, data })
   return data
 }
 
@@ -93,6 +103,9 @@ export async function apiSend<T>(method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', pa
     handleUnauthorized(path, res)
     throw await parseError(res)
   }
+  // Any successful mutation invalidates cached ETag entries (overview, detail,
+  // billing, etc.) and marks in-flight conditional GETs as stale.
+  clearApiCache()
   if (res.status === 204) return undefined as T
   const text = await res.text()
   if (!text) return undefined as T

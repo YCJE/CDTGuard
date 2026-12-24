@@ -206,15 +206,27 @@ func runServe(args []string) int {
 		serveErrCh <- nil
 	}()
 	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = server.Shutdown(shutdownCtx)
+	shutdownHTTPServer(server, 10*time.Second, logger)
 	serveErr := <-serveErrCh
 	logger.Info("CDT Guard stopped")
 	if serveErr != nil {
 		return 1
 	}
 	return 0
+}
+
+// shutdownHTTPServer drains in-flight requests up to timeout and forces open
+// connections closed if the deadline expires, so Serve/ListenAndServe always exits.
+func shutdownHTTPServer(server *http.Server, timeout time.Duration, logger *slog.Logger) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("graceful shutdown deadline exceeded, forcing connection close", "error", err)
+		_ = server.Close()
+	}
 }
 
 func runMigrate(args []string) int {

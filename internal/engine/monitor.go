@@ -61,6 +61,21 @@ func (e *Engine) runMonitorPool(ctx context.Context, job domain.Job, source stri
 	month := fetchedAt.In(domain.BillingZone).Format("2006-01")
 	percentage := usagePercent(traffic.UsedGB, pool.QuotaGB)
 
+	// Cumulative monthly CDT usage only resets at the billing month boundary.
+	// Never overwrite a newer snapshot with an out-of-order sample, and reject
+	// implausible mid-month collapses (for example a transient empty upstream
+	// page) so bogus low readings cannot clear IsStale or disarm the guard.
+	if hasRT && oldRT.BillingMonth == month {
+		if oldRT.FetchedAt != nil && fetchedAt.Before(*oldRT.FetchedAt) {
+			return fmt.Sprintf("忽略较旧的流量样本（当前 %.2fGB 保持不变）", oldRT.UsedGB), nil
+		}
+		if oldRT.UsedGB >= 2 && traffic.UsedGB < oldRT.UsedGB*0.5 {
+			cause := fmt.Errorf("CDT 用量在同账期内异常回落（%.2fGB -> %.2fGB），疑似上游异常数据，已保留原保护状态", oldRT.UsedGB, traffic.UsedGB)
+			e.handlePoolFailure(ctx, settings, pool, acc, oldRT, hasRT, now, cause)
+			return "", cause
+		}
+	}
+
 	wasStale := oldRT.StaleNotified || oldRT.IsStale
 	prevMonth := oldRT.BillingMonth
 	if err = e.store.SavePoolSample(ctx, pool.ID, month, traffic.UsedGB, percentage, fetchedAt, traffic.ByRegion, source); err != nil {
@@ -127,7 +142,9 @@ func (e *Engine) handlePoolFailure(ctx context.Context, settings domain.Settings
 		notified = true
 	}
 	_ = e.store.SavePoolFailure(ctx, pool.ID, now, cause.Error(), stale, notified)
-	_ = e.store.UpdateAccountHealth(ctx, acc.ID, acc.VerifiedAt, cause.Error())
+	// Do not touch verified_at on failure: a sibling pool of the same account may
+	// have succeeded more recently, and failure is not a credential verification.
+	_ = e.store.UpdateAccountHealth(ctx, acc.ID, nil, cause.Error())
 }
 
 func (e *Engine) refreshPoolInstances(ctx context.Context, acc domain.CloudAccount, instances []domain.Instance, now time.Time) map[int64]string {
@@ -175,9 +192,14 @@ func (e *Engine) refreshPoolInstances(ctx context.Context, acc domain.CloudAccou
 			}
 			rt.Status = info.Status
 			rt.StatusUpdatedAt = &now
+			clearKeepAlive := false
 			if rt.Status == domain.StatusRunning {
+				clearKeepAlive = rt.KeepAliveFailures != 0 || rt.KeepAliveNextAt != nil
 				rt.KeepAliveFailures = 0
 				rt.KeepAliveNextAt = nil
+				if inst.GuardStoppedMonth != "" {
+					_ = e.store.SetGuardStoppedMonth(ctx, inst.ID, "")
+				}
 			}
 			rt.InstanceType = info.InstanceType
 			rt.ChargeType = info.ChargeType
@@ -192,6 +214,9 @@ func (e *Engine) refreshPoolInstances(ctx context.Context, acc domain.CloudAccou
 			}
 			rt.LastError = ""
 			_ = e.store.SaveInstanceRuntime(ctx, rt)
+			if clearKeepAlive {
+				_ = e.store.UpdateKeepAliveState(ctx, inst.ID, 0, nil)
+			}
 			statuses[inst.ID] = rt.Status
 		}
 	}
@@ -209,27 +234,38 @@ func (e *Engine) handleMonthRollover(ctx context.Context, settings *domain.Setti
 		return
 	}
 	for _, inst := range instances {
-		if inst.GuardStoppedMonth != prevMonth || inst.ManualHold {
+		if !autoRecoverEligible(inst, pool, month) {
 			continue
 		}
 		if st := statuses[inst.ID]; st == domain.StatusRunning || st == domain.StatusStarting {
 			continue
 		}
-		key := fmt.Sprintf("autorecover:%d:%s:%d", pool.ID, month, inst.ID)
-		claimed, err := e.store.ClaimActionEvent(ctx, key, pool.ID, inst.ID, "auto_recover", month, prevMonth)
-		if err != nil || !claimed {
-			continue
-		}
-		if active, _ := e.store.HasActiveJob(ctx, domain.JobInstanceAction, 0, 0, inst.ID); active {
-			_ = e.store.DeleteActionEvent(ctx, key)
-			continue
-		}
-		payload, _ := json.Marshal(actionPayload{InstanceID: inst.ID, Action: domain.ActionStart, Source: domain.SourceAutoRecover})
-		if _, _, err = e.enqueue(ctx, domain.Job{Type: domain.JobInstanceAction, PoolID: pool.ID, InstanceID: inst.ID, Payload: string(payload), UniqueKey: key}); err != nil {
-			_ = e.store.DeleteActionEvent(ctx, key)
+		if err := e.enqueueAutoRecover(ctx, pool, inst, month, now); err != nil {
 			e.logger.Error("enqueue auto recover failed", "instance_id", inst.ID, "error", err)
 		}
 	}
+}
+
+// autoRecoverEligible reports whether an instance is still stopped due to a guard
+// stop from an earlier billing month and has not been manually held or recovered.
+func autoRecoverEligible(inst domain.Instance, pool domain.TrafficPool, month string) bool {
+	return pool.AutoRecover && !inst.ManualHold && inst.GuardStoppedMonth != "" && inst.GuardStoppedMonth < month
+}
+
+// enqueueAutoRecover queues an auto-recovery start, throttled to one attempt per
+// 15-minute bucket per instance. Bucketed UniqueKey deduplicates concurrent
+// enqueues atomically in SQLite without permanently consuming a monthly key when
+// an attempt is skipped (still stopping, stale data) or fails transiently.
+func (e *Engine) enqueueAutoRecover(ctx context.Context, pool domain.TrafficPool, inst domain.Instance, month string, now time.Time) error {
+	if active, err := e.store.HasActiveJob(ctx, domain.JobInstanceAction, 0, 0, inst.ID); err != nil {
+		return err
+	} else if active {
+		return nil
+	}
+	key := fmt.Sprintf("autorecover:%d:%s:%d", inst.ID, month, now.Unix()/900)
+	payload, _ := json.Marshal(actionPayload{InstanceID: inst.ID, Action: domain.ActionStart, Source: domain.SourceAutoRecover})
+	_, _, err := e.enqueue(ctx, domain.Job{Type: domain.JobInstanceAction, PoolID: pool.ID, InstanceID: inst.ID, Payload: string(payload), UniqueKey: key})
+	return err
 }
 
 func (e *Engine) evaluateGuard(ctx context.Context, settings *domain.Settings, pool domain.TrafficPool, rt domain.PoolRuntime, instances []domain.Instance, statuses map[int64]string, now time.Time, intervalSec int) {

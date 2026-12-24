@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, FileClock, RefreshCw, Search, ShieldCheck } from 'lucide-react'
 import { apiGet, errorMessage } from '../api'
 import { EmptyState, Spinner, StatusPill } from '../components/ui'
@@ -13,22 +13,24 @@ export function EventsPage() {
   const [error, setError] = useState('')
   const [query, setQuery] = useState('')
   const [severity, setSeverity] = useState<'all' | 'info' | 'warning' | 'critical'>('all')
+  const loadSeq = useRef(0)
 
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current
     setLoading(true)
     setError('')
     try {
       if (tab === 'events') {
         const res = await apiGet<{ events: EventItem[] }>('/api/v1/events?limit=200', { fresh: true })
-        setEvents(res.events || [])
+        if (loadSeq.current === seq) setEvents(res.events || [])
       } else {
         const res = await apiGet<{ logs: AuditLogItem[] }>('/api/v1/audit-logs?limit=200', { fresh: true })
-        setLogs(res.logs || [])
+        if (loadSeq.current === seq) setLogs(res.logs || [])
       }
     } catch (err) {
-      setError(errorMessage(err))
+      if (loadSeq.current === seq) setError(errorMessage(err))
     } finally {
-      setLoading(false)
+      if (loadSeq.current === seq) setLoading(false)
     }
   }, [tab])
 
@@ -83,7 +85,14 @@ export function EventsPage() {
 
       {tab === 'events' ? (
         <section className="panel">
-          {events === null ? <div className="chart-empty" style={{ height: 200 }}><Spinner size={22} label="加载事件…" /></div> : filteredEvents.length === 0 ? (
+          {events === null ? (
+            error ? (
+              <EmptyState icon={<Activity size={24} />} title="事件加载失败" description={error}
+                action={<button type="button" className="btn btn--soft" onClick={() => void load()}>重试</button>} />
+            ) : (
+              <div className="chart-empty" style={{ height: 200 }}><Spinner size={22} label="加载事件…" /></div>
+            )
+          ) : filteredEvents.length === 0 ? (
             <EmptyState icon={<Activity size={24} />} title="暂无匹配的事件" description="达到预警线、触发熔断、执行自动任务或账单刷新异常时会记录在这里。" />
           ) : (
             <ul className="event-feed">
@@ -109,7 +118,14 @@ export function EventsPage() {
         </section>
       ) : (
         <section className="panel">
-          {logs === null ? <div className="chart-empty" style={{ height: 200 }}><Spinner size={22} label="加载审计日志…" /></div> : filteredLogs.length === 0 ? (
+          {logs === null ? (
+            error ? (
+              <EmptyState icon={<ShieldCheck size={24} />} title="审计日志加载失败" description={error}
+                action={<button type="button" className="btn btn--soft" onClick={() => void load()}>重试</button>} />
+            ) : (
+              <div className="chart-empty" style={{ height: 200 }}><Spinner size={22} label="加载审计日志…" /></div>
+            )
+          ) : filteredLogs.length === 0 ? (
             <EmptyState icon={<ShieldCheck size={24} />} title="暂无审计日志" description="管理员登录、修改设置、实例操作与本机密码重置会记录在这里。" />
           ) : (
             <div className="table-wrap">

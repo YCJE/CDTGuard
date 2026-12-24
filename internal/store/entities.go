@@ -129,7 +129,9 @@ func (s *Store) UpdateAccount(ctx context.Context, id int64, name, siteType, akI
 }
 
 func (s *Store) UpdateAccountHealth(ctx context.Context, id int64, verifiedAt *time.Time, lastErr string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE cloud_accounts SET verified_at=?, last_error=?, updated_at=? WHERE id=? AND deleted_at IS NULL`,
+	// nil verifiedAt keeps the existing timestamp so concurrent failing pools do
+	// not overwrite a newer verification time from a sibling pool.
+	_, err := s.db.ExecContext(ctx, `UPDATE cloud_accounts SET verified_at=COALESCE(?, verified_at), last_error=?, updated_at=? WHERE id=? AND deleted_at IS NULL`,
 		unixPtr(verifiedAt), lastErr, unixNow(), id)
 	return err
 }
@@ -320,7 +322,7 @@ func (s *Store) SavePoolSample(ctx context.Context, poolID int64, month string, 
 				percentage=excluded.percentage,
 				sampled_at=excluded.sampled_at,
 				fetched_at=excluded.fetched_at,
-				last_attempt_at=excluded.last_attempt_at,
+				last_attempt_at=MAX(COALESCE(pool_runtime.last_attempt_at, 0), excluded.last_attempt_at),
 				by_region_json=excluded.by_region_json,
 				is_stale=0,
 				last_error='',
@@ -562,6 +564,91 @@ func (s *Store) UpdateInstance(ctx context.Context, inst domain.Instance) error 
 	return nil
 }
 
+// InstancePatch describes a partial configuration update. Only non-nil fields
+// are written, so concurrent HTTP and batch updates to disjoint fields never
+// overwrite each other via full-row read-modify-write.
+type InstancePatch struct {
+	Name             *string
+	PublicAlias      *string
+	DisplayOrder     *int
+	StopMode         *string
+	GuardAutoStop    *bool
+	KeepAliveEnabled *bool
+	ScheduleEnabled  *bool
+	ScheduleMode     *string
+	StartTime        *string
+	StopTime         *string
+	StartCron        *string
+	StopCron         *string
+}
+
+func (s *Store) UpdateInstancePatch(ctx context.Context, id int64, p InstancePatch) error {
+	sets := make([]string, 0, 13)
+	args := make([]any, 0, 14)
+	add := func(col string, val any) {
+		sets = append(sets, col+"=?")
+		args = append(args, val)
+	}
+	if p.Name != nil {
+		add("name", strings.TrimSpace(*p.Name))
+	}
+	if p.PublicAlias != nil {
+		alias := strings.TrimSpace(*p.PublicAlias)
+		if alias == "" && p.Name != nil {
+			alias = strings.TrimSpace(*p.Name)
+		}
+		add("public_alias", alias)
+	}
+	if p.DisplayOrder != nil {
+		add("display_order", *p.DisplayOrder)
+	}
+	if p.StopMode != nil {
+		mode := *p.StopMode
+		if mode != domain.StopModeStopCharging {
+			mode = domain.StopModeCharging
+		}
+		add("stop_mode", mode)
+	}
+	if p.GuardAutoStop != nil {
+		add("guard_auto_stop", boolInt(*p.GuardAutoStop))
+	}
+	if p.KeepAliveEnabled != nil {
+		add("keepalive_enabled", boolInt(*p.KeepAliveEnabled))
+	}
+	if p.ScheduleEnabled != nil {
+		add("schedule_enabled", boolInt(*p.ScheduleEnabled))
+	}
+	if p.ScheduleMode != nil {
+		mode := *p.ScheduleMode
+		if mode == "" {
+			mode = domain.ScheduleSimple
+		}
+		add("schedule_mode", mode)
+	}
+	if p.StartTime != nil {
+		add("start_time", strings.TrimSpace(*p.StartTime))
+	}
+	if p.StopTime != nil {
+		add("stop_time", strings.TrimSpace(*p.StopTime))
+	}
+	if p.StartCron != nil {
+		add("start_cron", strings.TrimSpace(*p.StartCron))
+	}
+	if p.StopCron != nil {
+		add("stop_cron", strings.TrimSpace(*p.StopCron))
+	}
+	add("updated_at", unixNow())
+	args = append(args, id)
+	res, err := s.db.ExecContext(ctx, `UPDATE instances SET `+strings.Join(sets, ", ")+` WHERE id=? AND deleted_at IS NULL`, args...)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) SoftDeleteInstance(ctx context.Context, id int64) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE instances SET deleted_at=?, updated_at=? WHERE id=? AND deleted_at IS NULL`, unixNow(), unixNow(), id)
 	if err != nil {
@@ -638,8 +725,7 @@ func (s *Store) SaveInstanceRuntime(ctx context.Context, rt domain.InstanceRunti
 			status=excluded.status, public_ip=excluded.public_ip, public_ipv6=excluded.public_ipv6, ip_updated_at=excluded.ip_updated_at,
 			instance_type=excluded.instance_type, charge_type=excluded.charge_type, internet_charge_type=excluded.internet_charge_type,
 			network_type=excluded.network_type, cdt_eligible=excluded.cdt_eligible, eligibility_reason=excluded.eligibility_reason,
-			status_updated_at=excluded.status_updated_at, last_error=excluded.last_error,
-			keepalive_failures=excluded.keepalive_failures, keepalive_next_at=excluded.keepalive_next_at`,
+			status_updated_at=excluded.status_updated_at, last_error=excluded.last_error`,
 		rt.InstanceID, rt.Status, rt.PublicIP, rt.PublicIPv6, unixPtr(rt.IPUpdatedAt), rt.InstanceType, rt.ChargeType, rt.InternetChargeType, rt.NetworkType,
 		boolInt(rt.CDTEligible), rt.EligibilityReason, unixPtr(rt.StatusUpdatedAt), rt.LastError, rt.KeepAliveFailures, unixPtr(rt.KeepAliveNextAt))
 	return err
@@ -697,9 +783,11 @@ func (s *Store) GetHistory(ctx context.Context, poolID int64, rangeKey string, n
 		if err = rows.Err(); err != nil {
 			return out, err
 		}
-		// Ensure the latest sample is visible even before its hour bucket is written.
+		// Ensure the latest sample is visible only when its hour bucket was not
+		// already written (compare whole-hour buckets, not second timestamps).
 		rt, ok, rtErr := s.GetPoolRuntime(ctx, poolID)
-		if rtErr == nil && ok && rt.FetchedAt != nil && rt.BillingMonth == month && (len(out.Points) == 0 || rt.FetchedAt.Unix() > lastAt) {
+		if rtErr == nil && ok && rt.FetchedAt != nil && rt.BillingMonth == month &&
+			(len(out.Points) == 0 || rt.FetchedAt.UTC().Truncate(time.Hour).Unix() > lastAt) {
 			out.Points = append(out.Points, domain.HistoryPoint{At: *rt.FetchedAt, UsedGB: rt.UsedGB})
 		}
 	}

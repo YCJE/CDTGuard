@@ -23,7 +23,7 @@ type ConfirmState = {
   confirmLabel: string
   tone?: 'primary' | 'danger'
   body?: ReactNode
-  run: () => Promise<void>
+  run: () => Promise<boolean>
 } | null
 
 type PendingMap = Record<string, boolean>
@@ -70,7 +70,7 @@ export function OverviewPage() {
     })
   }
 
-  const runJob = useCallback(async (key: string, start: () => Promise<Job>, successMessage: (job: Job) => string) => {
+  const runJob = useCallback(async (key: string, start: () => Promise<Job>, successMessage: (job: Job) => string): Promise<boolean> => {
     setPendingKey(key, true)
     try {
       const job = await start()
@@ -78,8 +78,10 @@ export function OverviewPage() {
       if (done.status === 'failed') throw new Error(done.error || '任务执行失败')
       toast(successMessage(done), 'success')
       await refreshOverview(true)
+      return true
     } catch (err) {
       toast(errorMessage(err), 'error')
+      return false
     } finally {
       setPendingKey(key, false)
     }
@@ -89,8 +91,10 @@ export function OverviewPage() {
     if (!confirm) return
     setConfirmBusy(true)
     try {
-      await confirm.run()
-      setConfirm(null)
+      const ok = await confirm.run()
+      if (ok) setConfirm(null)
+    } catch (err) {
+      toast(errorMessage(err), 'error')
     } finally {
       setConfirmBusy(false)
     }
@@ -137,11 +141,7 @@ export function OverviewPage() {
           <div><span>地域</span><span>{regionLabel(inst.region_id)}</span></div>
         </div>
       ),
-      run: async () => {
-        try {
-          await runJob(`inst-action-${inst.id}`, () => apiPost<Job>(`/api/v1/instances/${inst.id}/actions/stop`), () => '关机指令已发送，等待实例停止')
-        } catch { /* handled in runJob */ }
-      },
+      run: () => runJob(`inst-action-${inst.id}`, () => apiPost<Job>(`/api/v1/instances/${inst.id}/actions/stop`), () => '关机指令已发送，等待实例停止'),
     })
   }
 
@@ -159,8 +159,8 @@ export function OverviewPage() {
     }
   }
 
-  const runBatch = async (action: 'refresh' | 'start' | 'stop', ids: number[]) => {
-    if (ids.length === 0) return
+  const runBatch = async (action: 'refresh' | 'start' | 'stop', ids: number[]): Promise<boolean> => {
+    if (ids.length === 0) return false
     const key = `batch-${action}`
     setPendingKey(key, true)
     try {
@@ -185,8 +185,10 @@ export function OverviewPage() {
       }
       if (action === 'stop' || action === 'start') setSelectedIDs(new Set())
       await refreshOverview(true)
+      return true
     } catch (err) {
       toast(errorMessage(err), 'error')
+      return false
     } finally {
       setPendingKey(key, false)
     }
@@ -277,7 +279,7 @@ export function OverviewPage() {
                   ))}
                 </div>
               ),
-              run: async () => { await runBatch('stop', ids) },
+              run: () => runBatch('stop', ids),
             })
           }}
           onBatchSettings={() => setBatchSettingsOpen(true)}
@@ -641,8 +643,12 @@ function MultiDashboard({ pools, instances, selectedIDs, setSelectedIDs, pending
   const visibleIDs = groups.flatMap((g) => g.instances.map((i) => i.id))
   const allVisibleSelected = visibleIDs.length > 0 && visibleIDs.every((id) => selectedIDs.has(id))
   const toggleSelectAll = () => {
-    if (allVisibleSelected) setSelectedIDs(new Set())
-    else setSelectedIDs(new Set(visibleIDs))
+    // Toggle only the currently visible subset so hidden selections made under
+    // another filter are not silently wiped out.
+    const next = new Set(selectedIDs)
+    if (allVisibleSelected) visibleIDs.forEach((id) => next.delete(id))
+    else visibleIDs.forEach((id) => next.add(id))
+    setSelectedIDs(next)
   }
   const toggleOne = (id: number) => {
     const next = new Set(selectedIDs)

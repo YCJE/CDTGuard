@@ -52,8 +52,9 @@ type Server struct {
 
 	trusted []*net.IPNet
 
-	limitMu sync.Mutex
-	limits  map[string]*rateWindow
+	limitMu        sync.Mutex
+	limits         map[string]*rateWindow
+	lastLimitSweep time.Time
 
 	loginMu    sync.Mutex
 	loginFails map[string][]time.Time
@@ -208,9 +209,7 @@ func createSetupToken(ctx context.Context, st *store.Store, dataDir string) (str
 	if err != nil {
 		return "", err
 	}
-	if err = st.SetSetupTokenHash(ctx, security.TokenHash(token)); err != nil {
-		return "", err
-	}
+	newHash := security.TokenHash(token)
 	tokenPath := filepath.Join(dataDir, "setup.token")
 	tmpFile, err := os.CreateTemp(dataDir, ".setup-token-*")
 	if err != nil {
@@ -230,8 +229,22 @@ func createSetupToken(ctx context.Context, st *store.Store, dataDir string) (str
 		_ = os.Remove(tmp)
 		return "", err
 	}
+	oldHash, err := st.SetupTokenHash(ctx)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err = st.SetSetupTokenHash(ctx, newHash); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
 	if err = os.Rename(tmp, tokenPath); err != nil {
 		_ = os.Remove(tmp)
+		// Rename failed: restore old DB hash so the token still on disk keeps
+		// working instead of leaving an unmatchable hash in settings.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		_ = st.SetSetupTokenHash(rctx, oldHash)
+		cancel()
 		return "", err
 	}
 	return token, nil
@@ -267,24 +280,44 @@ func acceptsGzip(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
-		fields := strings.Split(strings.ToLower(part), ";")
-		encoding := strings.TrimSpace(fields[0])
-		if encoding != "gzip" && encoding != "*" {
-			continue
-		}
-		quality := 1.0
-		for _, param := range fields[1:] {
-			param = strings.TrimSpace(param)
-			if strings.HasPrefix(param, "q=") {
-				if parsed, err := strconv.ParseFloat(strings.TrimPrefix(param, "q="), 64); err == nil {
+	// RFC 9110: an explicit gzip entry overrides '*', regardless of order, and
+	// parameter names are case-insensitive. Invalid qvalues are unacceptable.
+	var gzipQ, starQ *float64
+	for _, header := range r.Header.Values("Accept-Encoding") {
+		for _, part := range strings.Split(header, ",") {
+			fields := strings.Split(strings.ToLower(part), ";")
+			encoding := strings.TrimSpace(fields[0])
+			if encoding == "" {
+				continue
+			}
+			quality := 1.0
+			for _, param := range fields[1:] {
+				key, value, ok := strings.Cut(strings.TrimSpace(param), "=")
+				if !ok || strings.TrimSpace(key) != "q" {
+					continue
+				}
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+				if err != nil || parsed < 0 || parsed > 1 {
+					quality = 0
+				} else {
 					quality = parsed
 				}
 			}
+			switch encoding {
+			case "gzip":
+				q := quality
+				gzipQ = &q
+			case "*":
+				q := quality
+				starQ = &q
+			}
 		}
-		if quality > 0 {
-			return true
-		}
+	}
+	if gzipQ != nil {
+		return *gzipQ > 0
+	}
+	if starQ != nil {
+		return *starQ > 0
 	}
 	return false
 }
@@ -489,18 +522,34 @@ func (s *Server) requestSecure(r *http.Request) bool {
 	if err != nil {
 		remoteHost = r.RemoteAddr
 	}
-	return s.isTrustedProxy(remoteHost) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
+	return s.isTrustedProxy(remoteHost) && strings.EqualFold(proto, "https")
 }
+
+const maxRateWindows = 4096
 
 func (s *Server) allowRate(key string, max int, window time.Duration) bool {
 	s.limitMu.Lock()
 	defer s.limitMu.Unlock()
 	now := time.Now()
-	if len(s.limits) > 2048 {
+	if len(s.limits) > 2048 && now.Sub(s.lastLimitSweep) >= time.Minute {
+		s.lastLimitSweep = now
 		cutoff := now.Add(-30 * time.Minute)
 		for k, e := range s.limits {
 			if e == nil || e.start.Before(cutoff) {
 				delete(s.limits, k)
+			}
+		}
+	}
+	if _, exists := s.limits[key]; !exists && len(s.limits) >= maxRateWindows {
+		// Hard bound memory under an IP-churn flood and evict a bounded batch so
+		// requests never perform an O(N) sweep while holding limitMu.
+		removed := 0
+		for k := range s.limits {
+			delete(s.limits, k)
+			removed++
+			if removed >= 256 {
+				break
 			}
 		}
 	}
@@ -545,6 +594,16 @@ func (s *Server) loginLocked(ip string) bool {
 func (s *Server) recordLoginFailure(ip string) {
 	s.loginMu.Lock()
 	defer s.loginMu.Unlock()
+	if _, exists := s.loginFails[ip]; !exists && len(s.loginFails) >= 2048 {
+		removed := 0
+		for k := range s.loginFails {
+			delete(s.loginFails, k)
+			removed++
+			if removed >= 256 {
+				break
+			}
+		}
+	}
 	s.loginFails[ip] = append(s.loginFails[ip], time.Now())
 	if len(s.loginFails[ip]) > 50 {
 		s.loginFails[ip] = s.loginFails[ip][len(s.loginFails[ip])-50:]
@@ -572,7 +631,9 @@ func (s *Server) clearAuthCookies(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) issueSession(w http.ResponseWriter, r *http.Request) (csrf string, err error) {
+var errPasswordChanged = errors.New("admin password changed during login")
+
+func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, expectedPassHash string) (csrf string, err error) {
 	token, err := security.NewToken(32)
 	if err != nil {
 		return "", err
@@ -581,8 +642,12 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request) (csrf stri
 	if err != nil {
 		return "", err
 	}
-	if err = s.store.CreateSession(r.Context(), security.TokenHash(token), security.TokenHash(csrf), s.clientIP(r), r.UserAgent(), sessionTTL); err != nil {
+	ok, err := s.store.CreateSession(r.Context(), expectedPassHash, security.TokenHash(token), security.TokenHash(csrf), s.clientIP(r), r.UserAgent(), sessionTTL)
+	if err != nil {
 		return "", err
+	}
+	if !ok {
+		return "", errPasswordChanged
 	}
 	s.setAuthCookies(w, r, token, csrf)
 	return csrf, nil

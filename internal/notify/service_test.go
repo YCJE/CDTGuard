@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +37,60 @@ func TestEnabledChannels(t *testing.T) {
 	cfg.Email.Host = "   "
 	if got := EnabledChannels(cfg); len(got) != 2 {
 		t.Fatalf("whitespace-only host must be treated as unconfigured, got %#v", got)
+	}
+}
+
+func TestSendEmailImplicitTLSHonorsContextDuringHandshake(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	// Accept connections and never speak TLS: simulates a blackholed SMTP server.
+	var mu sync.Mutex
+	var conns []net.Conn
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+		}
+	}()
+
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("parse port: %v", err)
+	}
+	cfg := domain.EmailConfig{
+		Host: "127.0.0.1", Port: port, Username: "user@example.com", Password: "secret",
+		To: "ops@example.com", Security: "ssl",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sendEmail(ctx, cfg, domain.NotificationEvent{Title: "test", Summary: "body"})
+	}()
+	select {
+	case sendErr := <-done:
+		if sendErr == nil {
+			t.Fatal("expected error from blackholed TLS server")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("TLS handshake ignored context cancellation and stalled sendEmail")
 	}
 }
 

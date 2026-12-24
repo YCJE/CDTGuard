@@ -217,6 +217,230 @@ func (te *testEnv) runtime(t *testing.T, id int64) domain.InstanceRuntime {
 	return rt
 }
 
+func TestGuardStopSkippedWhenGuardPausedBeforeExecution(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	if _, _, err := te.st.CreateLatch(ctx, te.pool.ID, "2026-12", 19.2); err != nil {
+		t.Fatalf("latch: %v", err)
+	}
+	payload, _ := json.Marshal(actionPayload{InstanceID: te.instance.ID, Action: domain.ActionStop, Source: domain.SourceGuard})
+	job, created, err := te.eng.enqueue(ctx, domain.Job{Type: domain.JobInstanceAction, PoolID: te.pool.ID, InstanceID: te.instance.ID, Payload: string(payload)})
+	if err != nil || !created || job.ID == "" {
+		t.Fatalf("enqueue guard stop: created=%v err=%v", created, err)
+	}
+	// Pause after the job is queued but before it executes.
+	pool := te.pool
+	pool.GuardPaused = true
+	if err := te.st.UpdatePool(ctx, pool); err != nil {
+		t.Fatalf("pause pool: %v", err)
+	}
+	done := te.drain(t)
+	if len(done) != 1 || done[0].Status != domain.JobCompleted {
+		t.Fatalf("expected one completed skipped job, got %#v", done)
+	}
+	if calls := te.fake.calls(); len(calls) != 0 {
+		t.Fatalf("guard-paused pool must not execute queued guard stops, calls=%#v", calls)
+	}
+	if got := te.runtime(t, te.instance.ID).Status; got != domain.StatusRunning {
+		t.Fatalf("instance should remain Running, got %s", got)
+	}
+}
+
+func TestAutoRecoverRetriesAfterFailureAndClearsGuardStoppedMonth(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	pool := te.pool
+	pool.AutoRecover = true
+	te.pool.AutoRecover = true
+	if err := te.st.UpdatePool(ctx, pool); err != nil {
+		t.Fatalf("update pool: %v", err)
+	}
+	if err := te.st.SetGuardStoppedMonth(ctx, te.instance.ID, "2026-11"); err != nil {
+		t.Fatalf("guard month: %v", err)
+	}
+	rt := te.runtime(t, te.instance.ID)
+	rt.Status = domain.StatusStopped
+	_ = te.st.SaveInstanceRuntime(ctx, rt)
+	te.fake.setStatus("i-test-1", domain.StatusStopped)
+	te.fake.setTraffic(domain.ScopeChina, 1)
+	te.fake.mu.Lock()
+	te.fake.fetchedAt = te.now
+	te.fake.mu.Unlock()
+	_ = te.st.SavePoolSample(ctx, te.pool.ID, "2026-12", 1, 5, te.now, map[string]float64{"cn-hangzhou": 1}, "auto")
+	_ = te.st.MarkPoolAttempt(ctx, te.pool.ID, te.now)
+
+	// First attempt fails transiently; GuardStoppedMonth must survive.
+	te.fake.controlErr = errors.New("temporary start failure")
+	if err := te.eng.Tick(ctx, te.now); err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	te.drain(t)
+	if calls := te.fake.calls(); len(calls) != 1 || calls[0] != "start:i-test-1" {
+		t.Fatalf("expected one failed start attempt, got %#v", calls)
+	}
+	if inst, _ := te.st.GetInstance(ctx, te.instance.ID); inst.GuardStoppedMonth != "2026-11" {
+		t.Fatalf("GuardStoppedMonth lost after failed start: %q", inst.GuardStoppedMonth)
+	}
+
+	// Retry in the next 15-minute bucket succeeds without Tick/drain blocking on
+	// a previously consumed permanent monthly key.
+	te.now = te.now.Add(16 * time.Minute)
+	te.eng.SetNow(func() time.Time { return te.now })
+	te.fake.controlErr = nil
+	te.fake.mu.Lock()
+	te.fake.fetchedAt = te.now
+	te.fake.mu.Unlock()
+	_ = te.st.SavePoolSample(ctx, te.pool.ID, "2026-12", 1.1, 5.5, te.now, map[string]float64{"cn-hangzhou": 1.1}, "auto")
+	_ = te.st.MarkPoolAttempt(ctx, te.pool.ID, te.now)
+	if err := te.eng.Tick(ctx, te.now); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	te.drain(t)
+	if calls := te.fake.calls(); len(calls) != 2 {
+		t.Fatalf("expected auto-recover retry in next bucket, got %#v", calls)
+	}
+	if inst, _ := te.st.GetInstance(ctx, te.instance.ID); inst.GuardStoppedMonth != "" {
+		t.Fatalf("successful auto-recover must clear GuardStoppedMonth, got %q", inst.GuardStoppedMonth)
+	}
+	if got := te.runtime(t, te.instance.ID).Status; got != domain.StatusStarting {
+		t.Fatalf("expected Starting after start, got %s", got)
+	}
+
+	// Once recovered, later unrelated stops in the new month are not auto-recovered.
+	te.now = te.now.Add(20 * time.Minute)
+	te.eng.SetNow(func() time.Time { return te.now })
+	rt = te.runtime(t, te.instance.ID)
+	rt.Status = domain.StatusStopped
+	_ = te.st.SaveInstanceRuntime(ctx, rt)
+	_ = te.st.MarkPoolAttempt(ctx, te.pool.ID, te.now)
+	_ = te.eng.Tick(ctx, te.now)
+	te.drain(t)
+	if calls := te.fake.calls(); len(calls) != 2 {
+		t.Fatalf("cleared guard-stopped instance must not be auto-recovered again, calls=%#v", calls)
+	}
+}
+
+func TestTickAutoRecoverWaitsForStoppedWithoutBurningBucket(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	pool := te.pool
+	pool.AutoRecover = true
+	te.pool.AutoRecover = true
+	_ = te.st.UpdatePool(ctx, pool)
+	_ = te.st.SetGuardStoppedMonth(ctx, te.instance.ID, "2026-11")
+	nowVal := te.now
+	rt := te.runtime(t, te.instance.ID)
+	rt.Status = domain.StatusStopping
+	rt.StatusUpdatedAt = &nowVal
+	_ = te.st.SaveInstanceRuntime(ctx, rt)
+	te.fake.setStatus("i-test-1", domain.StatusStopping)
+	te.fake.setTraffic(domain.ScopeChina, 1)
+	te.fake.mu.Lock()
+	te.fake.fetchedAt = te.now
+	te.fake.mu.Unlock()
+	_ = te.st.SavePoolSample(ctx, te.pool.ID, "2026-12", 1, 5, te.now, map[string]float64{"cn-hangzhou": 1}, "auto")
+	_ = te.st.MarkPoolAttempt(ctx, te.pool.ID, te.now)
+
+	// While still Stopping, auto-recovery must not attempt or claim the bucket.
+	if err := te.eng.Tick(ctx, te.now); err != nil {
+		t.Fatalf("tick stopping: %v", err)
+	}
+	te.drain(t)
+	if calls := te.fake.calls(); len(calls) != 0 {
+		t.Fatalf("must not start while instance is Stopping, got %#v", calls)
+	}
+
+	// Once it becomes Stopped within the same 15-minute bucket, recovery proceeds.
+	te.now = te.now.Add(time.Minute)
+	te.eng.SetNow(func() time.Time { return te.now })
+	rt.Status = domain.StatusStopped
+	_ = te.st.SaveInstanceRuntime(ctx, rt)
+	te.fake.setStatus("i-test-1", domain.StatusStopped)
+	_ = te.st.MarkPoolAttempt(ctx, te.pool.ID, te.now)
+	if err := te.eng.Tick(ctx, te.now); err != nil {
+		t.Fatalf("tick stopped: %v", err)
+	}
+	te.drain(t)
+	if calls := te.fake.calls(); len(calls) != 1 || calls[0] != "start:i-test-1" {
+		t.Fatalf("expected start once Stopped in same bucket, got %#v", calls)
+	}
+}
+
+func TestMonitorRejectsAnomalousTrafficCollapseAndStaleSample(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	pool := te.pool
+	pool.QuotaGB = 100
+	pool.WarningGB = 80
+	pool.StopGB = 90
+	_ = te.st.UpdatePool(ctx, pool)
+
+	te.fake.setTraffic(domain.ScopeChina, 50)
+	te.fake.mu.Lock()
+	te.fake.fetchedAt = te.now
+	te.fake.mu.Unlock()
+	if _, err := te.eng.runMonitorPool(ctx, domain.Job{PoolID: te.pool.ID}, "auto"); err != nil {
+		t.Fatalf("initial monitor: %v", err)
+	}
+
+	// Implausible same-month collapse to near zero must not overwrite usage.
+	te.fake.setTraffic(domain.ScopeChina, 0.2)
+	te.fake.mu.Lock()
+	te.fake.fetchedAt = te.now.Add(5 * time.Minute)
+	te.fake.mu.Unlock()
+	if _, err := te.eng.runMonitorPool(ctx, domain.Job{PoolID: te.pool.ID}, "auto"); err == nil {
+		t.Fatal("expected error for anomalous mid-month traffic collapse")
+	}
+	if rt, _, _ := te.st.GetPoolRuntime(ctx, te.pool.ID); rt.UsedGB != 50 {
+		t.Fatalf("collapsed sample overwrote usage: got %.2f want 50", rt.UsedGB)
+	}
+
+	// Out-of-order sample older than the stored FetchedAt must be ignored.
+	te.fake.setTraffic(domain.ScopeChina, 80)
+	te.fake.mu.Lock()
+	te.fake.fetchedAt = te.now.Add(-time.Minute)
+	te.fake.mu.Unlock()
+	if _, err := te.eng.runMonitorPool(ctx, domain.Job{PoolID: te.pool.ID}, "auto"); err != nil {
+		t.Fatalf("out-of-order monitor should skip gracefully: %v", err)
+	}
+	if rt, _, _ := te.st.GetPoolRuntime(ctx, te.pool.ID); rt.UsedGB != 50 {
+		t.Fatalf("stale sample overwrote usage: got %.2f want 50", rt.UsedGB)
+	}
+
+	// Normal non-decreasing sample recovers cleanly.
+	te.fake.setTraffic(domain.ScopeChina, 50.5)
+	te.fake.mu.Lock()
+	te.fake.fetchedAt = te.now.Add(10 * time.Minute)
+	te.fake.mu.Unlock()
+	if _, err := te.eng.runMonitorPool(ctx, domain.Job{PoolID: te.pool.ID}, "auto"); err != nil {
+		t.Fatalf("recovery monitor: %v", err)
+	}
+	if rt, _, _ := te.st.GetPoolRuntime(ctx, te.pool.ID); rt.UsedGB != 50.5 || rt.IsStale {
+		t.Fatalf("expected fresh usage 50.5, got %#v", rt)
+	}
+}
+
+func TestEnqueueBillingRefreshUnknownAccountAndClockSkew(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+	if _, err := te.eng.EnqueueBillingRefresh(ctx, 999999); err == nil {
+		t.Fatal("expected error for nonexistent account")
+	} else {
+		aerr, ok := err.(*ActionError)
+		if !ok || aerr.Code != "not_found" {
+			t.Fatalf("expected not_found ActionError, got %#v", err)
+		}
+	}
+	// Future last_attempt_at from clock skew must not suppress manual refresh.
+	if err := te.st.MarkBillingAttempt(ctx, te.account.ID, te.now.Add(time.Hour)); err != nil {
+		t.Fatalf("mark attempt: %v", err)
+	}
+	jobs, err := te.eng.EnqueueBillingRefresh(ctx, te.account.ID)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("expected manual billing job despite clock skew, jobs=%d err=%v", len(jobs), err)
+	}
+}
+
 func TestGuardTriggersOnceStopsAndLatches(t *testing.T) {
 	te := setupEnv(t, domain.PanelSingle)
 	ctx := context.Background()
@@ -656,6 +880,7 @@ func TestScheduledStartStopAndKeepaliveHappyPaths(t *testing.T) {
 	rt.KeepAliveFailures = 2
 	rt.KeepAliveNextAt = nil
 	_ = te.st.SaveInstanceRuntime(ctx, rt)
+	_ = te.st.UpdateKeepAliveState(ctx, te.instance.ID, 2, nil)
 	te.fake.setStatus("i-test-1", domain.StatusStopped)
 	te.now = time.Date(2026, 12, 19, 23, 36, 0, 0, domain.BillingZone)
 	te.eng.SetNow(func() time.Time { return te.now })
@@ -745,6 +970,9 @@ func TestRefreshStatusResetsKeepAliveFailuresOnRunning(t *testing.T) {
 	if err := te.st.SaveInstanceRuntime(ctx, rt); err != nil {
 		t.Fatalf("save runtime: %v", err)
 	}
+	if err := te.st.UpdateKeepAliveState(ctx, te.instance.ID, 3, &nextAt); err != nil {
+		t.Fatalf("seed keepalive state: %v", err)
+	}
 	// The provider fake reports the instance as Running (set in setupEnv).
 	if _, err := te.eng.runRefreshStatus(ctx, domain.Job{InstanceID: te.instance.ID}); err != nil {
 		t.Fatalf("refresh status: %v", err)
@@ -766,6 +994,9 @@ func TestMonitorRefreshResetsKeepAliveFailuresOnRunning(t *testing.T) {
 	if err := te.st.SaveInstanceRuntime(ctx, rt); err != nil {
 		t.Fatalf("save runtime: %v", err)
 	}
+	if err := te.st.UpdateKeepAliveState(ctx, te.instance.ID, 2, &nextAt); err != nil {
+		t.Fatalf("seed keepalive state: %v", err)
+	}
 	if _, err := te.eng.runMonitorPool(ctx, domain.Job{PoolID: te.pool.ID}, "auto"); err != nil {
 		t.Fatalf("monitor: %v", err)
 	}
@@ -785,6 +1016,9 @@ func TestKeepAliveFailureOnAlreadyRunningInstanceClearsState(t *testing.T) {
 	rt.KeepAliveNextAt = &nextAt
 	if err := te.st.SaveInstanceRuntime(ctx, rt); err != nil {
 		t.Fatalf("save runtime: %v", err)
+	}
+	if err := te.st.UpdateKeepAliveState(ctx, te.instance.ID, 2, &nextAt); err != nil {
+		t.Fatalf("seed keepalive state: %v", err)
 	}
 	te.eng.handleActionFailure(ctx, actionPayload{InstanceID: te.instance.ID, Source: domain.SourceKeepAlive}, errors.New("stale already-running error"))
 	got := te.runtime(t, te.instance.ID)

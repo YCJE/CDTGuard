@@ -1,9 +1,12 @@
 package engine
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
+	"cdtguard/internal/aliyun"
 	"cdtguard/internal/domain"
 )
 
@@ -82,6 +85,84 @@ func TestDueScheduledActionStopTakesPrecedenceOverStart(t *testing.T) {
 	if err := ValidateSchedule(domain.Instance{ScheduleEnabled: true, ScheduleMode: domain.ScheduleSimple, StartTime: "8:00", StopTime: "08:00"}); err == nil {
 		t.Fatal("equivalent clock times must be rejected regardless of zero padding")
 	}
+}
+
+func TestDueScheduledActionPicksMostRecentWithinWindow(t *testing.T) {
+	loc := domain.BillingZone
+	// Cron: stop at 08:00, start at 08:05. Recovering at 08:06 must run START.
+	cronInst := domain.Instance{ScheduleEnabled: true, ScheduleMode: domain.ScheduleAdvanced, StopCron: "0 8 * * *", StartCron: "5 8 * * *"}
+	now := time.Date(2026, 12, 19, 8, 6, 0, 0, loc)
+	act, ok := dueScheduledAction(cronInst, now, loc)
+	if !ok || act.Action != domain.ActionStart {
+		t.Fatalf("expected most recent action (start at 08:05) after restart at 08:06, got %#v ok=%v", act, ok)
+	}
+	// Reverse order: start at 08:00, stop at 08:05 -> most recent is stop.
+	cronInst.StartCron, cronInst.StopCron = "0 8 * * *", "5 8 * * *"
+	act, ok = dueScheduledAction(cronInst, now, loc)
+	if !ok || act.Action != domain.ActionStop {
+		t.Fatalf("expected most recent action (stop at 08:05), got %#v ok=%v", act, ok)
+	}
+
+	// Simple schedule where start and stop are close in a narrow window:
+	// stop=08:00, start=08:05 (startMin > stopMin). At 08:06 the latest action is start.
+	simpleInst := domain.Instance{ScheduleEnabled: true, ScheduleMode: domain.ScheduleSimple, StopTime: "08:00", StartTime: "08:05"}
+	act, ok = dueScheduledAction(simpleInst, now, loc)
+	if !ok || act.Action != domain.ActionStart || act.EventKey != "schedule:0:2026-12-19:start" {
+		t.Fatalf("expected simple start 08:05 to win over stop 08:00 at 08:06, got %#v ok=%v", act, ok)
+	}
+	// At 08:00:30 (same minute only stop fired), start is not yet due -> stop wins.
+	act, ok = dueScheduledAction(simpleInst, time.Date(2026, 12, 19, 8, 0, 30, 0, loc), loc)
+	if !ok || act.Action != domain.ActionStop {
+		t.Fatalf("expected stop at 08:00 before start 08:05, got %#v ok=%v", act, ok)
+	}
+}
+
+func TestProcessJobTimeoutMarksFailedAndPersistsKeepAliveBackoff(t *testing.T) {
+	te := setupEnv(t, domain.PanelSingle)
+	ctx := context.Background()
+
+	// Provider whose ControlInstance hangs until the job context expires.
+	te.fake.controlErr = nil
+	hangProvider := &ctxBlockingProvider{Provider: te.fake}
+	te.eng.provider = hangProvider
+	te.eng.jobTimeoutFn = func(string) time.Duration { return 60 * time.Millisecond }
+
+	inst := te.instance
+	inst.KeepAliveEnabled = true
+	_ = te.st.UpdateInstance(ctx, inst)
+	rt := te.runtime(t, te.instance.ID)
+	rt.Status = domain.StatusStopped
+	_ = te.st.SaveInstanceRuntime(ctx, rt)
+	te.fake.setStatus("i-test-1", domain.StatusStopped)
+	// Fresh traffic so stale data does not skip the keepalive job.
+	_ = te.st.SavePoolSample(ctx, te.pool.ID, "2026-12", 5, 25, te.now, map[string]float64{"cn-hangzhou": 5}, "auto")
+
+	payload, _ := json.Marshal(actionPayload{InstanceID: te.instance.ID, Action: domain.ActionStart, Source: domain.SourceKeepAlive})
+	job, _, err := te.eng.enqueue(ctx, domain.Job{Type: domain.JobInstanceAction, PoolID: te.pool.ID, InstanceID: te.instance.ID, Payload: string(payload)})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	te.drain(t)
+
+	stored, err := te.st.GetJob(ctx, job.ID)
+	if err != nil || stored.Status != domain.JobFailed {
+		t.Fatalf("expected timed-out job persisted as failed (not stuck running), got %#v err=%v", stored, err)
+	}
+	// Even though jobCtx was already canceled when ControlInstance returned,
+	// handleActionFailure must persist keepalive backoff with detached context.
+	after := te.runtime(t, te.instance.ID)
+	if after.KeepAliveFailures != 1 || after.KeepAliveNextAt == nil {
+		t.Fatalf("keepalive failure state lost after job timeout: failures=%d next=%v", after.KeepAliveFailures, after.KeepAliveNextAt)
+	}
+}
+
+type ctxBlockingProvider struct {
+	aliyun.Provider
+}
+
+func (p *ctxBlockingProvider) ControlInstance(ctx context.Context, cred aliyun.Credentials, region, instanceID, action, stopMode string) error {
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func TestRunningWindowOpen(t *testing.T) {

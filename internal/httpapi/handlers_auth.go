@@ -99,7 +99,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "setup_failed", "初始化失败: "+err.Error())
 		return
 	}
-	csrf, err := s.issueSession(w, r)
+	csrf, err := s.issueSession(w, r, "")
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "session_failed", "创建会话失败")
 		return
@@ -135,19 +135,24 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", "请求格式错误")
 		return
 	}
-	valid, err := s.store.VerifyAdminPassword(r.Context(), req.Password)
+	passHash, valid, err := s.store.VerifyAdminPasswordHash(r.Context(), req.Password)
 	if err != nil || !valid {
 		s.recordLoginFailure(ip)
 		s.audit(r, "anonymous", "login_failed", "admin", 0, "管理员登录失败")
 		writeError(w, r, http.StatusUnauthorized, "invalid_credentials", "密码错误")
 		return
 	}
-	s.clearLoginFailures(ip)
-	csrf, err := s.issueSession(w, r)
+	csrf, err := s.issueSession(w, r, passHash)
 	if err != nil {
+		if errors.Is(err, errPasswordChanged) {
+			s.recordLoginFailure(ip)
+			writeError(w, r, http.StatusUnauthorized, "invalid_credentials", "密码已变更，请重新登录")
+			return
+		}
 		writeError(w, r, http.StatusInternalServerError, "session_failed", "创建会话失败")
 		return
 	}
+	s.clearLoginFailures(ip)
 	s.audit(r, "admin", "login", "admin", 0, "管理员登录成功")
 	writeJSON(w, r, http.StatusOK, map[string]any{"success": true, "csrf_token": csrf})
 }
@@ -237,12 +242,15 @@ func validateNotificationConfig(cfg domain.NotificationConfig) error {
 	if strings.ContainsAny(email.Host+email.Username+email.To, "\r\n") {
 		return errors.New("SMTP 字段不能包含换行符")
 	}
+	if email.Port != 0 && (email.Port < 1 || email.Port > 65535) {
+		return errors.New("SMTP 端口必须在 1～65535 之间")
+	}
+	if email.Security != "" && !strings.EqualFold(email.Security, "ssl") && !strings.EqualFold(email.Security, "tls") && !strings.EqualFold(email.Security, "starttls") && !strings.EqualFold(email.Security, "none") {
+		return errors.New("SMTP 加密方式仅支持 ssl/tls/starttls/none")
+	}
 	if email.Enabled {
 		if strings.TrimSpace(email.Host) == "" || email.Port < 1 || email.Port > 65535 || strings.TrimSpace(email.Username) == "" || strings.TrimSpace(email.To) == "" {
 			return errors.New("SMTP 服务器、端口、用户名和收件人不能为空")
-		}
-		if email.Security != "" && !strings.EqualFold(email.Security, "ssl") && !strings.EqualFold(email.Security, "tls") && !strings.EqualFold(email.Security, "starttls") && !strings.EqualFold(email.Security, "none") {
-			return errors.New("SMTP 加密方式仅支持 ssl/tls/starttls/none")
 		}
 	}
 	if strings.ContainsAny(cfg.Telegram.Token+cfg.Telegram.ChatID, "\r\n") {
@@ -302,6 +310,7 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", "请求格式错误: "+err.Error())
 		return
 	}
+	req.Timezone = strings.TrimSpace(req.Timezone)
 	if req.Timezone == "" {
 		req.Timezone = "Asia/Shanghai"
 	}
@@ -396,7 +405,8 @@ func (s *Server) schedulePreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", "请求格式错误")
 		return
 	}
-	if strings.TrimSpace(req.Timezone) == "" {
+	req.Timezone = strings.TrimSpace(req.Timezone)
+	if req.Timezone == "" {
 		if settings, err := s.store.GetSettings(r.Context()); err == nil {
 			req.Timezone = settings.Timezone
 		}

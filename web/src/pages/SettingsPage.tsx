@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle, Bell, Check, Cloud, Eye, EyeOff, Globe2, LockKeyhole, Mail, Plus, RefreshCw,
   Send, Server, Settings2, ShieldAlert, ShieldCheck, Trash2, Webhook, XCircle,
@@ -69,14 +69,24 @@ export function SettingsPage() {
   const [resourceBusy, setResourceBusy] = useState('')
   const [confirmBusy, setConfirmBusy] = useState(false)
 
+  // Track unsaved edits per section so saving one tab (or refreshing settings
+  // in context) never wipes drafts the admin is still editing on another tab.
+  const dirtyRef = useRef({ general: false, public: false, notifications: false })
+
   useEffect(() => {
     if (!settings) return
-    setTimezone(settings.timezone || 'Asia/Shanghai')
-    setIntervalSec(settings.guard_interval_sec || 300)
-    setBillingEnabled(settings.billing_enabled)
-    setPublicEnabled(settings.public_enabled)
-    setPublicHistory(settings.public_show_history)
-    setNotifications(structuredClone(settings.notifications))
+    if (!dirtyRef.current.general) {
+      setTimezone(settings.timezone || 'Asia/Shanghai')
+      setIntervalSec(settings.guard_interval_sec || 300)
+      setBillingEnabled(settings.billing_enabled)
+    }
+    if (!dirtyRef.current.public) {
+      setPublicEnabled(settings.public_enabled)
+      setPublicHistory(settings.public_show_history)
+    }
+    if (!dirtyRef.current.notifications) {
+      setNotifications(structuredClone(settings.notifications))
+    }
   }, [settings])
 
   const accounts = useMemo(() => {
@@ -115,6 +125,9 @@ export function SettingsPage() {
         notifications: patch.notifications ?? settings.notifications,
       }
       const saved = await apiPut<Settings>('/api/v1/settings', payload)
+      if (section === 'general' || section === 'public' || section === 'notifications') {
+        dirtyRef.current[section] = false
+      }
       setSettings(saved)
       await refreshBootstrap()
       toast('设置已保存', 'success')
@@ -130,6 +143,7 @@ export function SettingsPage() {
   }
 
   const updateNotifications = (mutator: (draft: NotificationConfig) => void) => {
+    dirtyRef.current.notifications = true
     setNotifications((prev) => {
       if (!prev) return prev
       const next = structuredClone(prev)
@@ -292,13 +306,13 @@ export function SettingsPage() {
                 <div className="panel__head"><div><span className="eyebrow">GENERAL</span><h3>采集与显示</h3></div></div>
                 <div className="form-grid form-grid--2">
                   <Field label="业务时区" hint="用于定时开关机、计划预览与日志显示；CDT 账期始终按北京时间自然月。">
-                    <select className="select" value={timezone} onChange={(e) => setTimezone(e.target.value)}>
+                    <select className="select" value={timezone} onChange={(e) => { dirtyRef.current.general = true; setTimezone(e.target.value) }}>
                       {TIMEZONES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                       {!TIMEZONES.some(([value]) => value === timezone) && <option value={timezone}>{timezone}</option>}
                     </select>
                   </Field>
                   <Field label="流量轮询间隔" hint="CDT 数据存在延迟，过于频繁的轮询不会提升实时性；达到预警线附近可适当缩短。">
-                    <select className="select" value={interval} onChange={(e) => setIntervalSec(Number(e.target.value))}>
+                    <select className="select" value={interval} onChange={(e) => { dirtyRef.current.general = true; setIntervalSec(Number(e.target.value)) }}>
                       <option value={60}>每 60 秒</option>
                       <option value={120}>每 2 分钟</option>
                       <option value={300}>每 5 分钟（推荐）</option>
@@ -309,7 +323,7 @@ export function SettingsPage() {
                   </Field>
                 </div>
                 <div className="toggle-row toggle-row--bordered">
-                  <Toggle checked={billingEnabled} onChange={setBillingEnabled} label="启用费用与账单" />
+                  <Toggle checked={billingEnabled} onChange={(v) => { dirtyRef.current.general = true; setBillingEnabled(v) }} label="启用费用与账单" />
                   <div><strong>启用费用与账单自动刷新</strong><small>每 6 小时通过 BSS 读取余额、实例当月账单与 CDT 账单汇总；需授予 BSS 只读权限。</small></div>
                 </div>
                 <div className="settings-section__foot">
@@ -330,11 +344,11 @@ export function SettingsPage() {
             <section className="panel settings-section">
               <div className="panel__head"><div><span className="eyebrow">PUBLIC STATUS PAGE</span><h3>公开只读页面</h3></div><StatusPill tone={settings.public_enabled ? 'ok' : 'muted'}>{settings.public_enabled ? '已开启' : '默认关闭'}</StatusPill></div>
               <div className="toggle-row toggle-row--bordered">
-                <Toggle checked={publicEnabled} onChange={setPublicEnabled} label="开启公开访问" />
+                <Toggle checked={publicEnabled} onChange={(v) => { dirtyRef.current.public = true; setPublicEnabled(v) }} label="开启公开访问" />
                 <div><strong>允许未登录访客查看公开状态页</strong><small>访客看不到 IP、实例 ID、地域、账号、阈值、日志与账单，也不能触发刷新、开机、关机等操作。</small></div>
               </div>
               <div className="toggle-row toggle-row--bordered">
-                <Toggle checked={publicHistory} onChange={setPublicHistory} disabled={!publicEnabled} label="公开趋势图" />
+                <Toggle checked={publicHistory} onChange={(v) => { dirtyRef.current.public = true; setPublicHistory(v) }} disabled={!publicEnabled} label="公开趋势图" />
                 <div><strong>公开本月累计用量趋势图</strong><small>仅返回时间点与累计流量，不包含预警线、停机线等阈值；默认关闭。</small></div>
               </div>
               <div className="public-preview-card">

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,7 +55,17 @@ func open(dataDir string, recoverJobs bool) (*Store, error) {
 		return nil, err
 	}
 	dbPath := filepath.Join(dataDir, "data.sqlite")
-	db, err := sql.Open("sqlite", dbPath)
+	// Put PRAGMAs in the DSN so every new connection created by database/sql gets
+	// them (including replacements after query cancellation/interrupt, where the
+	// driver discards the old handle). Bare db.Exec only configures one handle.
+	pragmaVals := url.Values{}
+	pragmaVals.Add("_pragma", "busy_timeout(5000)")
+	pragmaVals.Add("_pragma", "journal_mode(WAL)")
+	pragmaVals.Add("_pragma", "synchronous(NORMAL)")
+	pragmaVals.Add("_pragma", "foreign_keys(1)")
+	escapedPath := strings.ReplaceAll(url.PathEscape(filepath.ToSlash(dbPath)), "%2F", "/")
+	dsn := "file:" + escapedPath + "?" + pragmaVals.Encode()
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -100,8 +111,10 @@ func (s *Store) WithTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	if err != nil {
 		return err
 	}
+	// Rollback is a no-op after Commit; without this defer a panic inside fn
+	// would leak the single SQLite connection and deadlock the whole store.
+	defer func() { _ = tx.Rollback() }()
 	if err = fn(tx); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()
@@ -387,6 +400,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
 CREATE TABLE IF NOT EXISTS sessions (
 	token_hash TEXT PRIMARY KEY,
 	csrf_hash TEXT NOT NULL,
+	password_hash TEXT NOT NULL DEFAULT '',
 	ip TEXT NOT NULL DEFAULT '',
 	user_agent TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
@@ -416,6 +430,15 @@ CREATE TABLE IF NOT EXISTS billing_state (
 func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, schemaV1); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
+	}
+	// Idempotent column addition for databases created before sessions were
+	// bound to the admin password hash.
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`); err != nil &&
+		!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		return fmt.Errorf("migrate sessions.password_hash: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE sessions SET password_hash=(SELECT value FROM settings WHERE key='admin_password') WHERE password_hash=''`); err != nil {
+		return fmt.Errorf("backfill sessions.password_hash: %w", err)
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, unixepoch())`)
 	return err
@@ -619,11 +642,18 @@ func (s *Store) Initialize(ctx context.Context, password string, cfg domain.Sett
 }
 
 func (s *Store) VerifyAdminPassword(ctx context.Context, password string) (bool, error) {
+	_, ok, err := s.VerifyAdminPasswordHash(ctx, password)
+	return ok, err
+}
+
+// VerifyAdminPasswordHash returns the exact password hash string that was
+// verified so callers can atomically bind a new session to it.
+func (s *Store) VerifyAdminPasswordHash(ctx context.Context, password string) (string, bool, error) {
 	encoded, err := s.settingRaw(ctx, keyAdminPassword)
 	if err != nil || encoded == "" {
-		return false, err
+		return "", false, err
 	}
-	return security.VerifyPassword(encoded, password), nil
+	return encoded, security.VerifyPassword(encoded, password), nil
 }
 
 func (s *Store) UpdateAdminPassword(ctx context.Context, password, keepTokenHash string) error {
@@ -675,11 +705,20 @@ func (s *Store) SetupTokenHash(ctx context.Context) (string, error) {
 
 // ---------- sessions ----------
 
-func (s *Store) CreateSession(ctx context.Context, tokenHash, csrfHash, ip, userAgent string, ttl time.Duration) error {
+// CreateSession inserts a session bound to the current admin password hash.
+// When expectedPassHash is non-empty, the insert only happens if the password in
+// settings is still that exact hash, closing the verify-then-insert race with
+// concurrent password changes. Returns false when no session was created.
+func (s *Store) CreateSession(ctx context.Context, expectedPassHash, tokenHash, csrfHash, ip, userAgent string, ttl time.Duration) (bool, error) {
 	now := time.Now().UTC()
-	_, err := s.db.ExecContext(ctx, `INSERT INTO sessions(token_hash, csrf_hash, ip, user_agent, created_at, expires_at, last_seen_at) VALUES(?,?,?,?,?,?,?)`,
-		tokenHash, csrfHash, ip, userAgent, unix(now), unix(now.Add(ttl)), unix(now))
-	return err
+	res, err := s.db.ExecContext(ctx, `INSERT INTO sessions(token_hash, csrf_hash, password_hash, ip, user_agent, created_at, expires_at, last_seen_at)
+		SELECT ?, ?, s.value, ?, ?, ?, ?, ? FROM settings s WHERE s.key=? AND (?='' OR s.value=?)`,
+		tokenHash, csrfHash, ip, userAgent, unix(now), unix(now.Add(ttl)), unix(now), keyAdminPassword, expectedPassHash, expectedPassHash)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (s *Store) ValidateSession(ctx context.Context, tokenHash string) (csrfHash string, valid bool, err error) {
@@ -687,7 +726,11 @@ func (s *Store) ValidateSession(ctx context.Context, tokenHash string) (csrfHash
 		return "", false, nil
 	}
 	var expires int64
-	err = s.db.QueryRowContext(ctx, `SELECT csrf_hash, expires_at FROM sessions WHERE token_hash=?`, tokenHash).Scan(&csrfHash, &expires)
+	// Sessions are only valid while their recorded password hash matches the
+	// current admin_password setting (also covers CLI password resets).
+	err = s.db.QueryRowContext(ctx, `SELECT s.csrf_hash, s.expires_at FROM sessions s
+		JOIN settings p ON p.key='admin_password' AND p.value != '' AND p.value = s.password_hash
+		WHERE s.token_hash=?`, tokenHash).Scan(&csrfHash, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}

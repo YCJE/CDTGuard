@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Activity, ArrowUpRight, Clock3, Globe2, LockKeyhole, Moon, RefreshCw, ShieldCheck, Sun } from 'lucide-react'
-import { apiGet, APIError } from '../api'
+import { apiGet, APIError, errorMessage } from '../api'
 import { BrandMark, Spinner, StatusPill } from '../components/ui'
 import { GaugeRing } from '../components/GaugeRing'
 import { HistoryChart } from '../components/HistoryChart'
@@ -19,6 +19,7 @@ export function PublicPage() {
   const [overview, setOverview] = useState<PublicOverview | null>(null)
   const [loading, setLoading] = useState(true)
   const [disabled, setDisabled] = useState(false)
+  const [loadError, setLoadError] = useState('')
   const [selectedPoolID, setSelectedPoolID] = useState('')
   const [history, setHistory] = useState<PublicHistoryResponse | null>(null)
 
@@ -27,12 +28,19 @@ export function PublicPage() {
       const data = await apiGet<PublicOverview>('/api/public/v1/overview')
       setOverview(data)
       setDisabled(false)
+      setLoadError('')
       setSelectedPoolID((current) => {
         if (data.pools.some((p) => p.id === current)) return current
         return data.pools[0]?.id || ''
       })
     } catch (err) {
-      if (err instanceof APIError && err.status === 404) setDisabled(true)
+      if (err instanceof APIError && err.status === 404) {
+        setDisabled(true)
+      } else {
+        // Keep any previously loaded snapshot visible, but surface the failure
+        // instead of misleadingly claiming no pools are configured.
+        setLoadError(errorMessage(err))
+      }
     } finally {
       setLoading(false)
     }
@@ -103,7 +111,14 @@ export function PublicPage() {
       </header>
 
       <main className="public-main">
-        {!overview || overview.pools.length === 0 ? (
+        {loadError && !overview ? (
+          <section className="public-empty">
+            <Globe2 size={34} />
+            <h2>无法加载公开状态</h2>
+            <p>{loadError}（若访问过于频繁，请稍后再试。）</p>
+            <button type="button" className="btn btn--soft" onClick={() => void load()}><RefreshCw size={15} />重试</button>
+          </section>
+        ) : !overview || overview.pools.length === 0 ? (
           <section className="public-empty">
             <Globe2 size={34} />
             <h2>暂无公开的实例状态</h2>
